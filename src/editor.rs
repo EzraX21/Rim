@@ -1,0 +1,979 @@
+use std::io;
+use std::path::PathBuf;
+
+use crate::buffer::Buffer;
+use crate::history::History;
+use crate::input::{self, Key};
+use crate::ui;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Insert,
+    Command,
+    Search,
+    Visual,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operator {
+    Delete,
+    Yank,
+    Change,
+}
+
+impl Operator {
+    fn key(self) -> char {
+        match self {
+            Operator::Delete => 'd',
+            Operator::Yank => 'y',
+            Operator::Change => 'c',
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Register {
+    Charwise(String),
+    Linewise(Vec<String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Pos {
+    pub row: usize,
+    pub col: usize,
+}
+
+pub struct Editor {
+    pub buffer: Buffer,
+    pub mode: Mode,
+    pub cursor_row: usize,
+    pub cursor_col: usize,
+    pub offset_row: usize,
+    pub offset_col: usize,
+    pub status: String,
+    pub command_line: String,
+    pub should_quit: bool,
+    history: History,
+    pending: Pending,
+    register: Option<Register>,
+    last_search: String,
+    visual_anchor: Option<Pos>,
+}
+
+#[derive(Default)]
+struct Pending {
+    count: Option<usize>,
+    g: bool,
+    op: Option<Operator>,
+    op_count: Option<usize>,
+}
+
+impl Editor {
+    pub fn new(file: Option<PathBuf>) -> io::Result<Self> {
+        Ok(Self {
+            buffer: Buffer::open(file)?,
+            mode: Mode::Normal,
+            cursor_row: 0,
+            cursor_col: 0,
+            offset_row: 0,
+            offset_col: 0,
+            status: String::new(),
+            command_line: String::new(),
+            should_quit: false,
+            history: History::new(),
+            pending: Pending::default(),
+            register: None,
+            last_search: String::new(),
+            visual_anchor: None,
+        })
+    }
+
+    pub fn run(&mut self) -> io::Result<()> {
+        let mut terminal = ui::init()?;
+        let result = self.event_loop(&mut terminal);
+        ui::restore(&mut terminal)?;
+        result
+    }
+
+    fn event_loop(&mut self, terminal: &mut ui::Terminal) -> io::Result<()> {
+        while !self.should_quit {
+            terminal.draw(self)?;
+            let key = input::read_key()?;
+            self.handle_key(key);
+        }
+        Ok(())
+    }
+
+    fn handle_key(&mut self, key: Key) {
+        match self.mode {
+            Mode::Normal => self.handle_normal(key),
+            Mode::Insert => self.handle_insert(key),
+            Mode::Command => self.handle_command(key),
+            Mode::Search => self.handle_search(key),
+            Mode::Visual => self.handle_visual(key),
+        }
+    }
+
+    fn handle_visual(&mut self, key: Key) {
+        match key {
+            Key::Esc | Key::Char('v') => {
+                self.mode = Mode::Normal;
+                self.visual_anchor = None;
+            }
+            Key::Ctrl('q') => self.should_quit = true,
+            Key::Char('h') | Key::Left => self.move_left(),
+            Key::Char('j') | Key::Down => self.move_down(),
+            Key::Char('k') | Key::Up => self.move_up(),
+            Key::Char('l') | Key::Right => self.move_right(),
+            Key::Char('w') => self.move_word_forward(),
+            Key::Char('b') => self.move_word_backward(),
+            Key::Char('e') => self.move_word_end(),
+            Key::Char('0') | Key::Home => self.cursor_col = 0,
+            Key::Char('$') | Key::End => self.cursor_col = self.line_len().saturating_sub(1),
+            Key::Char('G') => {
+                self.cursor_row = self.buffer.line_count().saturating_sub(1);
+                self.clamp_cursor_col();
+            }
+            Key::Char('g') => {
+                self.cursor_row = 0;
+                self.cursor_col = 0;
+            }
+            Key::Char('d') | Key::Char('x') => self.visual_operator(Operator::Delete),
+            Key::Char('y') => self.visual_operator(Operator::Yank),
+            Key::Char('c') => self.visual_operator(Operator::Change),
+            Key::Char('o') => {
+                if let Some(anchor) = self.visual_anchor {
+                    self.visual_anchor = Some(Pos {
+                        row: self.cursor_row,
+                        col: self.cursor_col,
+                    });
+                    self.cursor_row = anchor.row;
+                    self.cursor_col = anchor.col;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visual_operator(&mut self, op: Operator) {
+        let Some(anchor) = self.visual_anchor.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let cursor = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        self.mode = Mode::Normal;
+        self.apply_charwise(op, anchor, cursor);
+    }
+
+    pub fn visual_bounds(&self) -> Option<(Pos, Pos)> {
+        let anchor = self.visual_anchor?;
+        let cursor = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        Some(order(anchor, cursor))
+    }
+
+    fn handle_normal(&mut self, key: Key) {
+        if let Key::Char(ch) = key
+            && ch.is_ascii_digit()
+            && (self.pending.count.is_some()
+                || (ch != '0' && !self.pending.g && self.pending.op.is_none()))
+        {
+            let digit = ch.to_digit(10).unwrap() as usize;
+            let current = self.pending.count.unwrap_or(0);
+            self.pending.count = Some(current * 10 + digit);
+            return;
+        }
+
+        let count = self.pending.count.take();
+        let pending_g = std::mem::take(&mut self.pending.g);
+
+        if let Some(op) = self.pending.op {
+            self.handle_operator_key(op, key, count);
+            return;
+        }
+
+        match key {
+            Key::Ctrl('q') => self.should_quit = true,
+            Key::Ctrl('s') => self.save(),
+            Key::Ctrl('r') => self.redo(),
+            Key::Ctrl('u') => self.undo(),
+            Key::Char('h') | Key::Left => self.move_left_n(count.unwrap_or(1)),
+            Key::Char('j') | Key::Down => self.move_down_n(count.unwrap_or(1)),
+            Key::Char('k') | Key::Up => self.move_up_n(count.unwrap_or(1)),
+            Key::Char('l') | Key::Right => self.move_right_n(count.unwrap_or(1)),
+            Key::Char('0') | Key::Home => self.cursor_col = 0,
+            Key::Char('$') | Key::End => self.cursor_col = self.line_len().saturating_sub(1),
+            Key::Char('G') => {
+                self.cursor_row = self.buffer.line_count().saturating_sub(1);
+                self.clamp_cursor_col();
+            }
+            Key::Char('g') if pending_g => {
+                self.cursor_row = 0;
+                self.cursor_col = 0;
+            }
+            Key::Char('g') => self.pending.g = true,
+            Key::Char('i') => self.enter_insert(),
+            Key::Char('a') => {
+                if self.line_len() > 0 {
+                    self.cursor_col += 1;
+                }
+                self.enter_insert();
+            }
+            Key::Char('o') => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.buffer.split_line(self.cursor_row, self.line_len());
+                self.cursor_row += 1;
+                self.cursor_col = 0;
+                self.enter_insert();
+            }
+            Key::Char('v') => {
+                self.mode = Mode::Visual;
+                self.visual_anchor = Some(Pos {
+                    row: self.cursor_row,
+                    col: self.cursor_col,
+                });
+            }
+            Key::Char('x') | Key::Delete => self.delete_forward_n(count.unwrap_or(1)),
+            Key::Char('d') => self.begin_operator(Operator::Delete, count),
+            Key::Char('y') => self.begin_operator(Operator::Yank, count),
+            Key::Char('c') => self.begin_operator(Operator::Change, count),
+            Key::Char('p') => self.put(count.unwrap_or(1), true),
+            Key::Char('P') => self.put(count.unwrap_or(1), false),
+            Key::Char('w') => self.move_word_forward_n(count.unwrap_or(1)),
+            Key::Char('b') => self.move_word_backward_n(count.unwrap_or(1)),
+            Key::Char('e') => self.move_word_end_n(count.unwrap_or(1)),
+            Key::Char('u') => self.undo(),
+            Key::Char(':') => {
+                self.mode = Mode::Command;
+                self.command_line.clear();
+            }
+            Key::Char('/') => {
+                self.mode = Mode::Search;
+                self.command_line.clear();
+            }
+            Key::Char('n') => self.search_next(false),
+            Key::Char('N') => self.search_next(true),
+            Key::PageUp => self.page_move(-1),
+            Key::PageDown => self.page_move(1),
+            _ => {}
+        }
+    }
+
+    fn begin_operator(&mut self, op: Operator, count: Option<usize>) {
+        self.pending.op = Some(op);
+        self.pending.op_count = count;
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending.op = None;
+        self.pending.op_count = None;
+        self.pending.count = None;
+    }
+
+    fn handle_operator_key(&mut self, op: Operator, key: Key, count: Option<usize>) {
+        let op_count = self.pending.op_count;
+        let effective = match (op_count, count) {
+            (Some(a), Some(b)) => a * b,
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 1,
+        };
+
+        if key == Key::Esc {
+            self.clear_pending();
+            return;
+        }
+
+        if let Key::Char(ch) = key
+            && ch == op.key()
+        {
+            self.clear_pending();
+            self.apply_linewise(op, self.cursor_row, effective);
+            return;
+        }
+
+        self.clear_pending();
+
+        let linewise_motion = matches!(
+            key,
+            Key::Char('j')
+                | Key::Down
+                | Key::Char('k')
+                | Key::Up
+                | Key::Char('G')
+        );
+        let start = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+
+        if !self.apply_motion_key(key, effective) {
+            return;
+        }
+
+        let end = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+
+        if linewise_motion {
+            let (from, to) = order(start, end);
+            self.apply_linewise(op, from.row, to.row - from.row + 1);
+            return;
+        }
+
+        let mut end = end;
+        match key {
+            Key::Char('w') => {
+                if op == Operator::Change {
+                    let mut target = start;
+                    target.row = start.row;
+                    target.col = self.word_end_from(start);
+                    end = target;
+                } else if end.row == start.row && end.col > start.col {
+                    end.col -= 1;
+                }
+            }
+            _ => {}
+        }
+        self.apply_charwise(op, start, end);
+    }
+
+    fn word_end_from(&self, start: Pos) -> usize {
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let line = self.buffer.line(start.row);
+        let len = line.chars().count();
+        let mut col = start.col;
+        if col < len && line.chars().nth(col).map(is_word).unwrap_or(false) {
+            while col + 1 < len && line.chars().nth(col + 1).map(is_word).unwrap_or(false) {
+                col += 1;
+            }
+            return col;
+        }
+        while col < len && !line.chars().nth(col).map(is_word).unwrap_or(false) {
+            col += 1;
+        }
+        while col < len && line.chars().nth(col).map(is_word).unwrap_or(false) {
+            col += 1;
+        }
+        col.saturating_sub(1).min(len.saturating_sub(1))
+    }
+
+    fn apply_motion_key(&mut self, key: Key, count: usize) -> bool {
+        match key {
+            Key::Char('h') | Key::Left => {
+                self.move_left_n(count);
+                true
+            }
+            Key::Char('j') | Key::Down => {
+                self.move_down_n(count);
+                true
+            }
+            Key::Char('k') | Key::Up => {
+                self.move_up_n(count);
+                true
+            }
+            Key::Char('l') | Key::Right => {
+                self.move_right_n(count);
+                true
+            }
+            Key::Char('0') | Key::Home => {
+                self.cursor_col = 0;
+                true
+            }
+            Key::Char('$') | Key::End => {
+                self.cursor_col = self.line_len().saturating_sub(1);
+                true
+            }
+            Key::Char('w') => {
+                self.move_word_forward_n(count);
+                true
+            }
+            Key::Char('b') => {
+                self.move_word_backward_n(count);
+                true
+            }
+            Key::Char('e') => {
+                self.move_word_end_n(count);
+                true
+            }
+            Key::Char('G') => {
+                self.cursor_row = self.buffer.line_count().saturating_sub(1);
+                self.clamp_cursor_col();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_linewise(&mut self, op: Operator, start_row: usize, count: usize) {
+        match op {
+            Operator::Yank => {
+                let mut lines = Vec::with_capacity(count);
+                for i in 0..count {
+                    let row = start_row + i;
+                    if row >= self.buffer.line_count() {
+                        break;
+                    }
+                    lines.push(self.buffer.line(row).to_string());
+                }
+                self.register = Some(Register::Linewise(lines));
+                self.status = "yanked".to_string();
+            }
+            Operator::Delete => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                let mut removed = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if self.buffer.line_count() <= 1 {
+                        removed.push(String::new());
+                        self.buffer.delete_line(start_row);
+                        break;
+                    }
+                    removed.push(self.buffer.line(start_row).to_string());
+                    self.buffer.delete_line(start_row);
+                }
+                self.register = Some(Register::Linewise(removed));
+                self.cursor_row = start_row.min(self.buffer.line_count().saturating_sub(1));
+                self.clamp_cursor_col();
+                self.history.seal();
+            }
+            Operator::Change => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                let mut removed = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if self.buffer.line_count() <= 1 {
+                        removed.push(String::new());
+                        self.buffer.delete_line(start_row);
+                        break;
+                    }
+                    removed.push(self.buffer.line(start_row).to_string());
+                    self.buffer.delete_line(start_row);
+                }
+                self.register = Some(Register::Linewise(removed));
+                self.buffer.insert_lines(start_row, &[String::new()]);
+                self.cursor_row = start_row;
+                self.cursor_col = 0;
+                self.mode = Mode::Insert;
+            }
+        }
+    }
+
+    fn apply_charwise(&mut self, op: Operator, start: Pos, end: Pos) {
+        let (from, to) = order(start, end);
+        let text = self.range_text(from, to);
+        if text.is_empty() {
+            return;
+        }
+
+        match op {
+            Operator::Yank => {
+                self.register = Some(Register::Charwise(text));
+                self.status = "yanked".to_string();
+            }
+            Operator::Delete => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.register = Some(Register::Charwise(text));
+                self.delete_range(from, to);
+                self.cursor_row = from.row;
+                self.cursor_col = from.col;
+                self.clamp_cursor_col();
+                self.history.seal();
+            }
+            Operator::Change => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.register = Some(Register::Charwise(text));
+                self.delete_range(from, to);
+                self.cursor_row = from.row;
+                self.cursor_col = from.col;
+                self.mode = Mode::Insert;
+            }
+        }
+    }
+
+    fn range_text(&self, from: Pos, to: Pos) -> String {
+        if from.row == to.row {
+            let chars: Vec<char> = self.buffer.line(from.row).chars().collect();
+            let hi = (to.col + 1).min(chars.len());
+            if from.col >= hi {
+                return String::new();
+            }
+            return chars[from.col..hi].iter().collect();
+        }
+        let mut out = String::new();
+        let first: Vec<char> = self.buffer.line(from.row).chars().collect();
+        let lo = from.col.min(first.len());
+        out.extend(&first[lo..]);
+        for row in from.row + 1..to.row {
+            out.push('\n');
+            out.push_str(self.buffer.line(row));
+        }
+        out.push('\n');
+        let last: Vec<char> = self.buffer.line(to.row).chars().collect();
+        let hi = (to.col + 1).min(last.len());
+        out.extend(&last[..hi]);
+        out
+    }
+
+    fn delete_range(&mut self, from: Pos, to: Pos) {
+        if from.row == to.row {
+            let count = self.range_text(from, to).chars().count();
+            for _ in 0..count {
+                self.buffer.delete_char_at(from.row, from.col);
+            }
+            return;
+        }
+        let first_len = self.buffer.line(from.row).chars().count();
+        let prefix: String = self
+            .buffer
+            .line(from.row)
+            .chars()
+            .take(from.col.min(first_len))
+            .collect();
+        let last_chars: Vec<char> = self.buffer.line(to.row).chars().collect();
+        let suffix_start = (to.col + 1).min(last_chars.len());
+        let suffix: String = last_chars[suffix_start..].iter().collect();
+        for row in (from.row..=to.row).rev() {
+            self.buffer.delete_line(row);
+        }
+        self.buffer.insert_lines(from.row, &[format!("{prefix}{suffix}")]);
+    }
+
+    fn handle_insert(&mut self, key: Key) {
+        match key {
+            Key::Esc => {
+                self.history.seal();
+                self.mode = Mode::Normal;
+                self.clamp_cursor_col();
+            }
+            Key::Ctrl('s') => self.save(),
+            Key::Ctrl('q') => self.should_quit = true,
+            Key::Ctrl('u') => self.undo(),
+            Key::Char(ch) => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.insert_char(ch);
+            }
+            Key::Enter => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.newline();
+            }
+            Key::Backspace => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.backspace();
+            }
+            Key::Delete => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.delete_forward();
+            }
+            Key::Left => self.move_left(),
+            Key::Right => self.move_right(),
+            Key::Up => self.move_up(),
+            Key::Down => self.move_down(),
+            Key::Home => self.cursor_col = 0,
+            Key::End => self.cursor_col = self.line_len(),
+            Key::Tab => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                for _ in 0..4 {
+                    self.insert_char(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_command(&mut self, key: Key) {
+        match key {
+            Key::Esc => {
+                self.mode = Mode::Normal;
+                self.command_line.clear();
+            }
+            Key::Enter => {
+                let cmd = self.command_line.trim().to_string();
+                self.command_line.clear();
+                self.mode = Mode::Normal;
+                self.execute_command(&cmd);
+            }
+            Key::Backspace => {
+                self.command_line.pop();
+                if self.command_line.is_empty() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Key::Char(ch) => self.command_line.push(ch),
+            _ => {}
+        }
+    }
+
+    fn handle_search(&mut self, key: Key) {
+        match key {
+            Key::Esc => {
+                self.mode = Mode::Normal;
+                self.command_line.clear();
+            }
+            Key::Enter => {
+                let pattern = self.command_line.trim().to_string();
+                self.command_line.clear();
+                self.mode = Mode::Normal;
+                if pattern.is_empty() {
+                    if !self.last_search.is_empty() {
+                        self.search_next(false);
+                    }
+                } else {
+                    self.last_search = pattern;
+                    self.search_from_cursor(false);
+                }
+            }
+            Key::Backspace => {
+                self.command_line.pop();
+                if self.command_line.is_empty() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Key::Char(ch) => self.command_line.push(ch),
+            _ => {}
+        }
+    }
+
+    fn execute_command(&mut self, cmd: &str) {
+        match cmd {
+            "q" => {
+                if self.buffer.is_dirty() {
+                    self.status = "unsaved changes (use :q! to discard)".to_string();
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            "q!" => self.should_quit = true,
+            "w" => self.save(),
+            "wq" => {
+                self.save();
+                if !self.buffer.is_dirty() {
+                    self.should_quit = true;
+                }
+            }
+            "" => {}
+            other => self.status = format!("not an editor command: {other}"),
+        }
+    }
+
+    fn enter_insert(&mut self) {
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.mode = Mode::Insert;
+    }
+
+    fn line_len(&self) -> usize {
+        self.buffer.line(self.cursor_row).chars().count()
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        self.buffer.insert_char(self.cursor_row, self.cursor_col, ch);
+        self.cursor_col += 1;
+    }
+
+    fn newline(&mut self) {
+        self.buffer.split_line(self.cursor_row, self.cursor_col);
+        self.cursor_row += 1;
+        self.cursor_col = 0;
+    }
+
+    fn backspace(&mut self) {
+        if let Some((row, col)) = self.buffer.delete_char_before(self.cursor_row, self.cursor_col) {
+            self.cursor_row = row;
+            self.cursor_col = col;
+        }
+    }
+
+    fn delete_forward(&mut self) {
+        self.buffer.delete_char_at(self.cursor_row, self.cursor_col);
+        self.clamp_cursor_col();
+    }
+
+    fn delete_forward_n(&mut self, count: usize) {
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        for _ in 0..count {
+            self.delete_forward();
+        }
+        self.history.seal();
+    }
+
+    fn put(&mut self, count: usize, after: bool) {
+        let Some(reg) = self.register.clone() else {
+            self.status = "nothing in register".to_string();
+            return;
+        };
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        match reg {
+            Register::Linewise(lines) => {
+                let mut block = Vec::with_capacity(lines.len() * count);
+                for _ in 0..count {
+                    block.extend(lines.iter().cloned());
+                }
+                let at = if after {
+                    self.cursor_row + 1
+                } else {
+                    self.cursor_row
+                };
+                self.buffer.insert_lines(at, &block);
+                self.cursor_row = at;
+                self.cursor_col = 0;
+            }
+            Register::Charwise(text) => {
+                let text = text.repeat(count);
+                let len = self.line_len();
+                let at = if after {
+                    (self.cursor_col + 1).min(len)
+                } else {
+                    self.cursor_col
+                };
+                self.buffer.insert_str(self.cursor_row, at, &text);
+                self.cursor_col = at + text.chars().count();
+                self.clamp_cursor_col();
+            }
+        }
+        self.history.seal();
+    }
+
+    fn move_word_forward_n(&mut self, count: usize) {
+        for _ in 0..count {
+            self.move_word_forward();
+        }
+    }
+
+    fn move_word_forward(&mut self) {
+        let len = self.line_len();
+        let mut col = self.cursor_col;
+        let line = self.buffer.line(self.cursor_row);
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+
+        let current_is_word = line.chars().nth(col).map(is_word).unwrap_or(false);
+        if current_is_word {
+            while col < len && line.chars().nth(col).map(is_word).unwrap_or(false) {
+                col += 1;
+            }
+        }
+        while col < len && !line.chars().nth(col).map(is_word).unwrap_or(false) {
+            col += 1;
+        }
+
+        if col >= len && self.cursor_row + 1 < self.buffer.line_count() {
+            self.cursor_row += 1;
+            self.cursor_col = 0;
+            let next = self.buffer.line(self.cursor_row);
+            let next_len = next.chars().count();
+            let mut c = 0;
+            while c < next_len && !next.chars().nth(c).map(is_word).unwrap_or(false) {
+                c += 1;
+            }
+            self.cursor_col = c.min(next_len.saturating_sub(1));
+        } else {
+            self.cursor_col = col.min(len.saturating_sub(1));
+        }
+    }
+
+    fn move_word_backward_n(&mut self, count: usize) {
+        for _ in 0..count {
+            self.move_word_backward();
+        }
+    }
+
+    fn move_word_backward(&mut self) {
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        if self.cursor_col == 0 {
+            if self.cursor_row == 0 {
+                return;
+            }
+            self.cursor_row -= 1;
+            self.cursor_col = self.line_len().saturating_sub(1);
+            return;
+        }
+        let line = self.buffer.line(self.cursor_row);
+        let mut col = self.cursor_col;
+        while col > 0 && !line.chars().nth(col - 1).map(is_word).unwrap_or(false) {
+            col -= 1;
+        }
+        while col > 0 && line.chars().nth(col - 1).map(is_word).unwrap_or(false) {
+            col -= 1;
+        }
+        self.cursor_col = col;
+    }
+
+    fn move_word_end_n(&mut self, count: usize) {
+        for _ in 0..count {
+            self.move_word_end();
+        }
+    }
+
+    fn move_word_end(&mut self) {
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let len = self.line_len();
+        let line = self.buffer.line(self.cursor_row);
+        let mut col = self.cursor_col;
+        if col < len && line.chars().nth(col).map(is_word).unwrap_or(false) {
+            while col + 1 < len && line.chars().nth(col + 1).map(is_word).unwrap_or(false) {
+                col += 1;
+            }
+            self.cursor_col = col;
+            return;
+        }
+        while col < len && !line.chars().nth(col).map(is_word).unwrap_or(false) {
+            col += 1;
+        }
+        while col < len && line.chars().nth(col).map(is_word).unwrap_or(false) {
+            col += 1;
+        }
+        self.cursor_col = col.saturating_sub(1).min(len.saturating_sub(1));
+    }
+
+    fn search_next(&mut self, backwards: bool) {
+        if self.last_search.is_empty() {
+            self.status = "no previous search".to_string();
+            return;
+        }
+        self.search_from_cursor(backwards);
+    }
+
+    fn search_from_cursor(&mut self, backwards: bool) {
+        let pattern = self.last_search.clone();
+        if pattern.is_empty() {
+            return;
+        }
+        let total = self.buffer.line_count();
+        if total == 0 {
+            return;
+        }
+        let start = self.cursor_row;
+        for step in 1..=total {
+            let row = if backwards {
+                (start + total - step) % total
+            } else {
+                (start + step) % total
+            };
+            let line = self.buffer.line(row);
+            let found = if backwards {
+                line.rfind(&pattern)
+            } else {
+                line.find(&pattern)
+            };
+            if let Some(byte_idx) = found {
+                let char_col = line[..byte_idx].chars().count();
+                self.cursor_row = row;
+                self.cursor_col = char_col;
+                return;
+            }
+        }
+        self.status = format!("pattern not found: {pattern}");
+    }
+
+    fn undo(&mut self) {
+        if self.history.undo(&mut self.buffer, &mut self.cursor_row, &mut self.cursor_col) {
+            self.status = "undo".to_string();
+            self.clamp_cursor_col();
+        } else {
+            self.status = "already at oldest change".to_string();
+        }
+    }
+
+    fn redo(&mut self) {
+        if self.history.redo(&mut self.buffer, &mut self.cursor_row, &mut self.cursor_col) {
+            self.status = "redo".to_string();
+            self.clamp_cursor_col();
+        } else {
+            self.status = "already at newest change".to_string();
+        }
+    }
+
+    fn move_up(&mut self) {
+        if self.cursor_row > 0 {
+            self.cursor_row -= 1;
+            self.clamp_cursor_col();
+        }
+    }
+
+    fn move_down(&mut self) {
+        if self.cursor_row + 1 < self.buffer.line_count() {
+            self.cursor_row += 1;
+            self.clamp_cursor_col();
+        }
+    }
+
+    fn move_left(&mut self) {
+        if self.cursor_col > 0 {
+            self.cursor_col -= 1;
+        } else if self.cursor_row > 0 {
+            self.cursor_row -= 1;
+            self.cursor_col = self.line_len();
+        }
+    }
+
+    fn move_right(&mut self) {
+        let len = self.line_len();
+        if self.cursor_col < len {
+            self.cursor_col += 1;
+        } else if self.cursor_row + 1 < self.buffer.line_count() {
+            self.cursor_row += 1;
+            self.cursor_col = 0;
+        }
+    }
+
+    fn move_up_n(&mut self, count: usize) {
+        for _ in 0..count {
+            self.move_up();
+        }
+    }
+
+    fn move_down_n(&mut self, count: usize) {
+        for _ in 0..count {
+            self.move_down();
+        }
+    }
+
+    fn move_left_n(&mut self, count: usize) {
+        for _ in 0..count {
+            self.move_left();
+        }
+    }
+
+    fn move_right_n(&mut self, count: usize) {
+        for _ in 0..count {
+            self.move_right();
+        }
+    }
+
+    fn page_move(&mut self, dir: isize) {
+        let step = 20isize;
+        let target = self.cursor_row as isize + dir * step;
+        let max = self.buffer.line_count().saturating_sub(1) as isize;
+        self.cursor_row = target.clamp(0, max) as usize;
+        self.clamp_cursor_col();
+    }
+
+    fn clamp_cursor_col(&mut self) {
+        let len = self.line_len();
+        if self.mode == Mode::Normal {
+            self.cursor_col = self.cursor_col.min(len.saturating_sub(1));
+        } else {
+            self.cursor_col = self.cursor_col.min(len);
+        }
+    }
+
+    fn save(&mut self) {
+        self.history.seal();
+        match self.buffer.save() {
+            Ok(()) => self.status = "saved".to_string(),
+            Err(e) => self.status = format!("save failed: {e}"),
+        }
+    }
+}
+
+fn order(a: Pos, b: Pos) -> (Pos, Pos) {
+    if a.row < b.row || (a.row == b.row && a.col <= b.col) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
