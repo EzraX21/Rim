@@ -87,6 +87,7 @@ pub struct Editor {
     insert_keys: Option<Vec<Key>>,
     block_insert_rows: Option<(usize, usize, usize)>,
     last_search: String,
+    search_re: Option<regex::Regex>,
     pub search_highlight: bool,
     visual_anchor: Option<Pos>,
     pending_plugin_command: Option<(String, String)>,
@@ -124,6 +125,7 @@ impl Editor {
             insert_keys: None,
             block_insert_rows: None,
             last_search: String::new(),
+            search_re: None,
             search_highlight: false,
             visual_anchor: None,
             pending_plugin_command: None,
@@ -1025,9 +1027,15 @@ impl Editor {
                         self.search_next(false);
                     }
                 } else {
-                    self.last_search = pattern;
-                    self.search_highlight = true;
-                    self.search_from_cursor(false);
+                    match regex::Regex::new(&pattern) {
+                        Ok(re) => {
+                            self.last_search = pattern;
+                            self.search_re = Some(re);
+                            self.search_highlight = true;
+                            self.search_from_cursor(false);
+                        }
+                        Err(e) => self.status = format!("invalid pattern: {e}"),
+                    }
                 }
             }
             Key::Backspace => {
@@ -1376,27 +1384,24 @@ impl Editor {
     }
 
     pub fn search_matches(&self, row: usize) -> Vec<(usize, usize)> {
-        if !self.search_highlight || self.last_search.is_empty() {
+        if !self.search_highlight {
             return Vec::new();
         }
+        let Some(re) = self.search_re.as_ref() else {
+            return Vec::new();
+        };
         let line = self.buffer.line(row);
-        let mut out = Vec::new();
-        let mut from = 0;
-        while let Some(byte_idx) = line[from..].find(&self.last_search) {
-            let start_byte = from + byte_idx;
-            let start_col = line[..start_byte].chars().count();
-            let end_col = start_col + self.last_search.chars().count();
-            out.push((start_col, end_col));
-            from = start_byte + self.last_search.len();
-            if from > line.len() {
-                break;
-            }
-        }
-        out
+        re.find_iter(line)
+            .map(|m| {
+                let start_col = line[..m.start()].chars().count();
+                let end_col = line[..m.end()].chars().count();
+                (start_col, end_col)
+            })
+            .collect()
     }
 
     fn search_next(&mut self, backwards: bool) {
-        if self.last_search.is_empty() {
+        if self.search_re.is_none() {
             self.status = "no previous search".to_string();
             return;
         }
@@ -1404,26 +1409,41 @@ impl Editor {
     }
 
     fn search_from_cursor(&mut self, backwards: bool) {
-        let pattern = self.last_search.clone();
-        if pattern.is_empty() {
+        let Some(re) = self.search_re.clone() else {
             return;
-        }
+        };
         let total = self.buffer.line_count();
         if total == 0 {
             return;
         }
         let start = self.cursor_row;
-        for step in 1..=total {
+        for step in 0..total {
             let row = if backwards {
                 (start + total - step) % total
             } else {
                 (start + step) % total
             };
             let line = self.buffer.line(row);
-            let found = if backwards {
-                line.rfind(&pattern)
+            let found = if step == 0 {
+                let cursor_byte = byte_to_char_start(line, self.cursor_col);
+                if backwards {
+                    re.find_iter(line)
+                        .filter(|m| m.start() < cursor_byte)
+                        .last()
+                        .map(|m| m.start())
+                } else {
+                    let after = cursor_byte
+                        + line[cursor_byte..]
+                            .chars()
+                            .next()
+                            .map(char::len_utf8)
+                            .unwrap_or(0);
+                    re.find_at(line, after).map(|m| m.start())
+                }
+            } else if backwards {
+                re.find_iter(line).last().map(|m| m.start())
             } else {
-                line.find(&pattern)
+                re.find(line).map(|m| m.start())
             };
             if let Some(byte_idx) = found {
                 let char_col = line[..byte_idx].chars().count();
@@ -1432,7 +1452,7 @@ impl Editor {
                 return;
             }
         }
-        self.status = format!("pattern not found: {pattern}");
+        self.status = format!("pattern not found: {}", self.last_search);
     }
 
     fn undo(&mut self) {
@@ -1576,6 +1596,13 @@ fn event_loop(
         }
     }
     Ok(())
+}
+
+fn byte_to_char_start(line: &str, char_col: usize) -> usize {
+    line.char_indices()
+        .nth(char_col)
+        .map(|(i, _)| i)
+        .unwrap_or(line.len())
 }
 
 fn order(a: Pos, b: Pos) -> (Pos, Pos) {
