@@ -76,6 +76,25 @@ impl Terminal {
             }
             let text = editor.buffer.line(row);
             let visible = slice_cols(text, v.left, v.cols);
+            if let Some((top, bottom, left, right)) = editor.visual_block_bounds() {
+                if row >= top && row <= bottom {
+                    let line_chars = text.chars().count();
+                    let lo = left.min(line_chars);
+                    let hi = (right + 1).min(line_chars);
+                    let prefix: String = text.chars().skip(v.left).take(lo.saturating_sub(v.left)).collect();
+                    let selected: String = text.chars().skip(lo.max(v.left)).take(hi.saturating_sub(lo.max(v.left))).collect();
+                    let suffix: String = text.chars().skip(hi).take(v.cols.saturating_sub(hi.saturating_sub(v.left))).collect();
+                    queue!(self.out, MoveTo(0, i as u16), crossterm::style::Print(prefix))?;
+                    queue!(
+                        self.out,
+                        crossterm::style::SetAttribute(crossterm::style::Attribute::Reverse),
+                        crossterm::style::Print(selected),
+                        crossterm::style::SetAttribute(crossterm::style::Attribute::NoReverse),
+                        crossterm::style::Print(suffix)
+                    )?;
+                    continue;
+                }
+            }
             if let Some((from_row, to_row)) = editor.visual_line_bounds() {
                 if row >= from_row && row <= to_row {
                     queue!(
@@ -152,6 +171,7 @@ impl Terminal {
             Mode::Insert => "INSERT",
             Mode::Visual => "VISUAL",
             Mode::VisualLine => "VISUAL LINE",
+            Mode::VisualBlock => "VISUAL BLOCK",
             Mode::Command | Mode::Search => unreachable!(),
         };
         let name = editor

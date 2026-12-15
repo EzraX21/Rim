@@ -95,6 +95,7 @@ impl PluginHost {
                     Mode::Search => "search",
                     Mode::Visual => "visual",
                     Mode::VisualLine => "visual_line",
+                    Mode::VisualBlock => "visual_block",
                 };
                 Ok(mode.to_string())
             })?,
@@ -145,6 +146,7 @@ impl PluginHost {
                     "insert" => Mode::Insert,
                     "visual" => Mode::Visual,
                     "visual_line" => Mode::VisualLine,
+                    "visual_block" => Mode::VisualBlock,
                     _ => {
                         return Err(mlua::Error::external(format!("unknown mode: {mode}")));
                     }

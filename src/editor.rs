@@ -17,6 +17,7 @@ pub enum Mode {
     Search,
     Visual,
     VisualLine,
+    VisualBlock,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,7 @@ struct Pending {
     g: bool,
     op: Option<Operator>,
     op_count: Option<usize>,
+    r: bool,
 }
 
 impl Editor {
@@ -105,6 +107,100 @@ impl Editor {
             Mode::Search => self.handle_search(key),
             Mode::Visual => self.handle_visual(key),
             Mode::VisualLine => self.handle_visual_line(key),
+            Mode::VisualBlock => self.handle_visual_block(key),
+        }
+    }
+
+    fn handle_visual_block(&mut self, key: Key) {
+        match key {
+            Key::Esc | Key::Ctrl('v') => {
+                self.mode = Mode::Normal;
+                self.visual_anchor = None;
+            }
+            Key::Ctrl('q') => self.should_quit = true,
+            Key::Char('h') | Key::Left => self.move_left(),
+            Key::Char('j') | Key::Down => self.move_down(),
+            Key::Char('k') | Key::Up => self.move_up(),
+            Key::Char('l') | Key::Right => self.move_right(),
+            Key::Char('0') | Key::Home => self.cursor_col = 0,
+            Key::Char('$') | Key::End => self.cursor_col = self.line_len().saturating_sub(1),
+            Key::Char('G') => {
+                self.cursor_row = self.buffer.line_count().saturating_sub(1);
+                self.clamp_cursor_col();
+            }
+            Key::Char('g') => {
+                self.cursor_row = 0;
+                self.cursor_col = 0;
+            }
+            Key::Char('d') | Key::Char('x') => self.visual_block_operator(Operator::Delete),
+            Key::Char('y') => self.visual_block_operator(Operator::Yank),
+            Key::Char('c') => self.visual_block_operator(Operator::Change),
+            Key::Char('o') => {
+                if let Some(anchor) = self.visual_anchor {
+                    self.visual_anchor = Some(Pos {
+                        row: self.cursor_row,
+                        col: self.cursor_col,
+                    });
+                    self.cursor_row = anchor.row;
+                    self.cursor_col = anchor.col;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn visual_block_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        let anchor = self.visual_anchor?;
+        let cursor = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        let (from, to) = order(anchor, cursor);
+        Some((from.row, to.row, from.col, to.col))
+    }
+
+    fn visual_block_operator(&mut self, op: Operator) {
+        let Some((top, bottom, left, right)) = self.visual_block_bounds() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        self.visual_anchor = None;
+        self.mode = Mode::Normal;
+        let right = right + 1;
+        match op {
+            Operator::Yank => {
+                let mut lines = Vec::new();
+                for row in top..=bottom {
+                    let chars: Vec<char> = self.buffer.line(row).chars().collect();
+                    let lo = left.min(chars.len());
+                    let hi = right.min(chars.len());
+                    lines.push(chars[lo..hi].iter().collect());
+                }
+                self.register = Some(Register::Linewise(lines));
+                self.status = "yanked".to_string();
+            }
+            Operator::Delete | Operator::Change => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                let mut removed = Vec::new();
+                for row in top..=bottom {
+                    let chars: Vec<char> = self.buffer.line(row).chars().collect();
+                    let lo = left.min(chars.len());
+                    let hi = right.min(chars.len());
+                    removed.push(chars[lo..hi].iter().collect::<String>());
+                    for _ in 0..hi.saturating_sub(lo) {
+                        self.buffer.delete_char_at(row, lo);
+                    }
+                }
+                self.register = Some(Register::Linewise(removed));
+                self.cursor_row = top;
+                self.cursor_col = left;
+                self.clamp_cursor_col();
+                if op == Operator::Change {
+                    self.mode = Mode::Insert;
+                } else {
+                    self.history.seal();
+                }
+            }
         }
     }
 
@@ -262,6 +358,13 @@ impl Editor {
         let count = self.pending.count.take();
         let pending_g = std::mem::take(&mut self.pending.g);
 
+        if std::mem::take(&mut self.pending.r) {
+            if let Key::Char(ch) = key {
+                self.replace_char(ch, count.unwrap_or(1));
+            }
+            return;
+        }
+
         if let Some(op) = self.pending.op {
             self.handle_operator_key(op, key, count);
             return;
@@ -294,6 +397,14 @@ impl Editor {
                 }
                 self.enter_insert();
             }
+            Key::Char('A') => {
+                self.cursor_col = self.line_len();
+                self.enter_insert();
+            }
+            Key::Char('I') => {
+                self.cursor_col = 0;
+                self.enter_insert();
+            }
             Key::Char('o') => {
                 self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
                 self.buffer.split_line(self.cursor_row, self.line_len());
@@ -301,6 +412,15 @@ impl Editor {
                 self.cursor_col = 0;
                 self.enter_insert();
             }
+            Key::Char('O') => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.buffer.insert_lines(self.cursor_row, &[String::new()]);
+                self.cursor_col = 0;
+                self.enter_insert();
+            }
+            Key::Char('r') => self.pending.r = true,
+            Key::Char('J') => self.join_lines(count.unwrap_or(1)),
+            Key::Char('~') => self.toggle_case(count.unwrap_or(1)),
             Key::Char('v') => {
                 self.mode = Mode::Visual;
                 self.visual_anchor = Some(Pos {
@@ -310,6 +430,13 @@ impl Editor {
             }
             Key::Char('V') => {
                 self.mode = Mode::VisualLine;
+                self.visual_anchor = Some(Pos {
+                    row: self.cursor_row,
+                    col: self.cursor_col,
+                });
+            }
+            Key::Ctrl('v') => {
+                self.mode = Mode::VisualBlock;
                 self.visual_anchor = Some(Pos {
                     row: self.cursor_row,
                     col: self.cursor_col,
@@ -773,6 +900,67 @@ impl Editor {
     fn delete_forward(&mut self) {
         self.buffer.delete_char_at(self.cursor_row, self.cursor_col);
         self.clamp_cursor_col();
+    }
+
+    fn replace_char(&mut self, ch: char, count: usize) {
+        let len = self.line_len();
+        if len == 0 {
+            return;
+        }
+        let end = (self.cursor_col + count).min(len);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        for col in self.cursor_col..end {
+            self.buffer.delete_char_at(self.cursor_row, col);
+            self.buffer.insert_char(self.cursor_row, col, ch);
+        }
+        self.cursor_col = end.saturating_sub(1);
+        self.history.seal();
+    }
+
+    fn join_lines(&mut self, count: usize) {
+        if self.cursor_row + 1 >= self.buffer.line_count() {
+            return;
+        }
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        let mut joined = count;
+        while joined > 0 && self.cursor_row + 1 < self.buffer.line_count() {
+            let next = self.buffer.line(self.cursor_row + 1).trim_start().to_string();
+            let cur_len = self.line_len();
+            if cur_len > 0 && !next.is_empty() {
+                self.buffer.insert_str(self.cursor_row, cur_len, " ");
+            }
+            self.buffer.insert_str(self.cursor_row, self.line_len(), &next);
+            self.buffer.delete_line(self.cursor_row + 1);
+            joined -= 1;
+        }
+        self.history.seal();
+    }
+
+    fn toggle_case(&mut self, count: usize) {
+        if self.line_len() == 0 {
+            return;
+        }
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        let mut col = self.cursor_col;
+        for _ in 0..count {
+            let Some(ch) = self.buffer.line(self.cursor_row).chars().nth(col) else {
+                break;
+            };
+            let swapped: String = if ch.is_uppercase() {
+                ch.to_lowercase().collect()
+            } else {
+                ch.to_uppercase().collect()
+            };
+            self.buffer.delete_char_at(self.cursor_row, col);
+            self.buffer.insert_str(self.cursor_row, col, &swapped);
+            col += swapped.chars().count();
+            if col >= self.line_len() {
+                col = self.line_len().saturating_sub(1);
+                break;
+            }
+        }
+        self.cursor_col = col;
+        self.history.seal();
     }
 
     fn delete_forward_n(&mut self, count: usize) {
