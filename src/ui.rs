@@ -134,6 +134,35 @@ impl Terminal {
                     continue;
                 }
             }
+            let matches = editor.search_matches(row);
+            if !matches.is_empty() {
+                let chars: Vec<char> = text.chars().collect();
+                let view_end = v.left + v.cols;
+                let mut col = v.left;
+                for (start, end) in matches {
+                    if end <= col || start >= view_end {
+                        continue;
+                    }
+                    let lo = start.max(col).min(chars.len());
+                    let hi = end.min(view_end).min(chars.len());
+                    let plain: String = chars[col.min(chars.len())..lo].iter().collect();
+                    let hit: String = chars[lo..hi].iter().collect();
+                    queue!(
+                        self.out,
+                        MoveTo((col - v.left) as u16, i as u16),
+                        crossterm::style::Print(plain),
+                        crossterm::style::SetBackgroundColor(crossterm::style::Color::DarkYellow),
+                        crossterm::style::Print(hit),
+                        crossterm::style::ResetColor
+                    )?;
+                    col = hi;
+                }
+                if col < view_end.min(chars.len()) {
+                    let rest: String = chars[col..view_end.min(chars.len())].iter().collect();
+                    queue!(self.out, MoveTo((col - v.left) as u16, i as u16), crossterm::style::Print(rest))?;
+                }
+                continue;
+            }
             queue!(self.out, MoveTo(0, i as u16), crossterm::style::Print(visible))?;
         }
 

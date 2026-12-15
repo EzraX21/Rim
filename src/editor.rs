@@ -87,6 +87,7 @@ pub struct Editor {
     insert_keys: Option<Vec<Key>>,
     block_insert_rows: Option<(usize, usize, usize)>,
     last_search: String,
+    pub search_highlight: bool,
     visual_anchor: Option<Pos>,
     pending_plugin_command: Option<(String, String)>,
     pending_events: Vec<String>,
@@ -123,6 +124,7 @@ impl Editor {
             insert_keys: None,
             block_insert_rows: None,
             last_search: String::new(),
+            search_highlight: false,
             visual_anchor: None,
             pending_plugin_command: None,
             pending_events: Vec::new(),
@@ -1024,6 +1026,7 @@ impl Editor {
                     }
                 } else {
                     self.last_search = pattern;
+                    self.search_highlight = true;
                     self.search_from_cursor(false);
                 }
             }
@@ -1054,6 +1057,15 @@ impl Editor {
                 if !self.buffer.is_dirty() {
                     self.should_quit = true;
                 }
+            }
+            "noh" | "nohlsearch" => {
+                self.search_highlight = false;
+            }
+            "set hlsearch" => {
+                self.search_highlight = true;
+            }
+            "set nohlsearch" => {
+                self.search_highlight = false;
             }
             "" => {}
             other => {
@@ -1361,6 +1373,26 @@ impl Editor {
             col += 1;
         }
         self.cursor_col = col.saturating_sub(1).min(len.saturating_sub(1));
+    }
+
+    pub fn search_matches(&self, row: usize) -> Vec<(usize, usize)> {
+        if !self.search_highlight || self.last_search.is_empty() {
+            return Vec::new();
+        }
+        let line = self.buffer.line(row);
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(byte_idx) = line[from..].find(&self.last_search) {
+            let start_byte = from + byte_idx;
+            let start_col = line[..start_byte].chars().count();
+            let end_col = start_col + self.last_search.chars().count();
+            out.push((start_col, end_col));
+            from = start_byte + self.last_search.len();
+            if from > line.len() {
+                break;
+            }
+        }
+        out
     }
 
     fn search_next(&mut self, backwards: bool) {
