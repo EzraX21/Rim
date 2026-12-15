@@ -42,6 +42,7 @@ impl Operator {
 enum Register {
     Charwise(String),
     Linewise(Vec<String>),
+    Block(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -84,6 +85,7 @@ pub struct Editor {
     active_register: Option<char>,
     last_change: Option<Recorded>,
     insert_keys: Option<Vec<Key>>,
+    block_insert_rows: Option<(usize, usize, usize)>,
     last_search: String,
     visual_anchor: Option<Pos>,
     pending_plugin_command: Option<(String, String)>,
@@ -119,6 +121,7 @@ impl Editor {
             active_register: None,
             last_change: None,
             insert_keys: None,
+            block_insert_rows: None,
             last_search: String::new(),
             visual_anchor: None,
             pending_plugin_command: None,
@@ -189,6 +192,9 @@ impl Editor {
             Key::Char('d') | Key::Char('x') => self.visual_block_operator(Operator::Delete),
             Key::Char('y') => self.visual_block_operator(Operator::Yank),
             Key::Char('c') => self.visual_block_operator(Operator::Change),
+            Key::Char('p') | Key::Char('P') => self.visual_block_put(),
+            Key::Char('I') => self.visual_block_insert(true),
+            Key::Char('A') => self.visual_block_insert(false),
             Key::Char('o') => {
                 if let Some(anchor) = self.visual_anchor {
                     self.visual_anchor = Some(Pos {
@@ -201,6 +207,45 @@ impl Editor {
             }
             _ => {}
         }
+    }
+
+    fn visual_block_put(&mut self) {
+        let Some((top, _bottom, left, _right)) = self.visual_block_bounds() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let Some(Register::Block(lines)) = self.read_register() else {
+            self.visual_anchor = None;
+            self.mode = Mode::Normal;
+            self.status = "nothing in register".to_string();
+            return;
+        };
+        self.visual_anchor = None;
+        self.mode = Mode::Normal;
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        for (i, text) in lines.iter().enumerate() {
+            let row = top + i;
+            if row >= self.buffer.line_count() {
+                self.buffer.append_line(String::new());
+            }
+            self.buffer.insert_str(row, left, text);
+        }
+        self.history.seal();
+    }
+
+    fn visual_block_insert(&mut self, before: bool) {
+        let Some((top, bottom, left, right)) = self.visual_block_bounds() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let col = if before { left } else { right + 1 };
+        self.visual_anchor = None;
+        self.mode = Mode::Insert;
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.cursor_row = top;
+        self.cursor_col = col.min(self.line_len());
+        self.block_insert_rows = Some((top, bottom, col));
+        self.insert_keys = Some(Vec::new());
     }
 
     pub fn visual_block_bounds(&self) -> Option<(usize, usize, usize, usize)> {
@@ -230,7 +275,7 @@ impl Editor {
                     let hi = right.min(chars.len());
                     lines.push(chars[lo..hi].iter().collect());
                 }
-                self.store_register(Register::Linewise(lines));
+                self.store_register(Register::Block(lines));
                 self.status = "yanked".to_string();
             }
             Operator::Delete | Operator::Change => {
@@ -245,13 +290,14 @@ impl Editor {
                         self.buffer.delete_char_at(row, lo);
                     }
                 }
-                self.store_register(Register::Linewise(removed));
+                self.store_register(Register::Block(removed));
                 self.cursor_row = top;
                 self.cursor_col = left;
                 self.clamp_cursor_col();
                 if op == Operator::Change {
                     self.mode = Mode::Insert;
                     self.insert_keys = Some(Vec::new());
+                    self.block_insert_rows = Some((top, bottom, left));
                 } else {
                     self.history.seal();
                 }
@@ -867,8 +913,29 @@ impl Editor {
         self.buffer.insert_lines(from.row, &[format!("{prefix}{suffix}")]);
     }
 
+    fn finish_block_insert(&mut self) {
+        let Some((top, bottom, col)) = self.block_insert_rows.take() else {
+            return;
+        };
+        let chars: Vec<char> = self.buffer.line(top).chars().collect();
+        let end = self.cursor_col.min(chars.len());
+        if end <= col || col >= chars.len() {
+            return;
+        }
+        let text: String = chars[col..end].iter().collect();
+        for row in top + 1..=bottom {
+            if row >= self.buffer.line_count() {
+                break;
+            }
+            let len = self.buffer.line(row).chars().count();
+            let at = col.min(len);
+            self.buffer.insert_str(row, at, &text);
+        }
+    }
+
     fn handle_insert(&mut self, key: Key) {
         if key == Key::Esc {
+            self.finish_block_insert();
             self.history.seal();
             self.mode = Mode::Normal;
             self.clamp_cursor_col();
@@ -1182,6 +1249,23 @@ impl Editor {
                 };
                 self.buffer.insert_str(self.cursor_row, at, &text);
                 self.cursor_col = at + text.chars().count();
+                self.clamp_cursor_col();
+            }
+            Register::Block(lines) => {
+                let col = if after {
+                    (self.cursor_col + 1).min(self.line_len())
+                } else {
+                    self.cursor_col
+                };
+                for (i, text) in lines.iter().enumerate() {
+                    let row = self.cursor_row + i;
+                    if row >= self.buffer.line_count() {
+                        self.buffer.append_line(String::new());
+                    }
+                    self.buffer.insert_str(row, col, text);
+                }
+                self.cursor_row = self.cursor_row.min(self.buffer.line_count().saturating_sub(1));
+                self.cursor_col = col;
                 self.clamp_cursor_col();
             }
         }
