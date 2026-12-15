@@ -76,6 +76,18 @@ impl Terminal {
             }
             let text = editor.buffer.line(row);
             let visible = slice_cols(text, v.left, v.cols);
+            if let Some((from_row, to_row)) = editor.visual_line_bounds() {
+                if row >= from_row && row <= to_row {
+                    queue!(
+                        self.out,
+                        MoveTo(0, i as u16),
+                        crossterm::style::SetAttribute(crossterm::style::Attribute::Reverse),
+                        crossterm::style::Print(visible),
+                        crossterm::style::SetAttribute(crossterm::style::Attribute::NoReverse)
+                    )?;
+                    continue;
+                }
+            }
             if let Some((sel_from, sel_to)) = editor.visual_bounds() {
                 if row >= sel_from.row && row <= sel_to.row {
                     let line_chars = text.chars().count();
@@ -139,6 +151,7 @@ impl Terminal {
             Mode::Normal => "NORMAL",
             Mode::Insert => "INSERT",
             Mode::Visual => "VISUAL",
+            Mode::VisualLine => "VISUAL LINE",
             Mode::Command | Mode::Search => unreachable!(),
         };
         let name = editor

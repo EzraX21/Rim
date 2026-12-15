@@ -13,6 +13,7 @@ pub enum Mode {
     Command,
     Search,
     Visual,
+    VisualLine,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,7 +113,68 @@ impl Editor {
             Mode::Command => self.handle_command(key),
             Mode::Search => self.handle_search(key),
             Mode::Visual => self.handle_visual(key),
+            Mode::VisualLine => self.handle_visual_line(key),
         }
+    }
+
+    fn handle_visual_line(&mut self, key: Key) {
+        match key {
+            Key::Esc | Key::Char('V') => {
+                self.mode = Mode::Normal;
+                self.visual_anchor = None;
+            }
+            Key::Ctrl('q') => self.should_quit = true,
+            Key::Char('h') | Key::Left => self.move_left(),
+            Key::Char('j') | Key::Down => self.move_down(),
+            Key::Char('k') | Key::Up => self.move_up(),
+            Key::Char('l') | Key::Right => self.move_right(),
+            Key::Char('G') => {
+                self.cursor_row = self.buffer.line_count().saturating_sub(1);
+                self.clamp_cursor_col();
+            }
+            Key::Char('g') => {
+                self.cursor_row = 0;
+                self.cursor_col = 0;
+            }
+            Key::Char('d') | Key::Char('x') => self.visual_line_operator(Operator::Delete),
+            Key::Char('y') => self.visual_line_operator(Operator::Yank),
+            Key::Char('c') => self.visual_line_operator(Operator::Change),
+            Key::Char('o') => {
+                if let Some(anchor) = self.visual_anchor {
+                    self.visual_anchor = Some(Pos {
+                        row: self.cursor_row,
+                        col: self.cursor_col,
+                    });
+                    self.cursor_row = anchor.row;
+                    self.cursor_col = anchor.col;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visual_line_operator(&mut self, op: Operator) {
+        let Some(anchor) = self.visual_anchor.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let cursor = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        let (from, to) = order(anchor, cursor);
+        self.mode = Mode::Normal;
+        self.apply_linewise(op, from.row, to.row - from.row + 1);
+    }
+
+    pub fn visual_line_bounds(&self) -> Option<(usize, usize)> {
+        let anchor = self.visual_anchor?;
+        let cursor = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        let (from, to) = order(anchor, cursor);
+        Some((from.row, to.row))
     }
 
     fn handle_visual(&mut self, key: Key) {
@@ -234,6 +296,13 @@ impl Editor {
             }
             Key::Char('v') => {
                 self.mode = Mode::Visual;
+                self.visual_anchor = Some(Pos {
+                    row: self.cursor_row,
+                    col: self.cursor_col,
+                });
+            }
+            Key::Char('V') => {
+                self.mode = Mode::VisualLine;
                 self.visual_anchor = Some(Pos {
                     row: self.cursor_row,
                     col: self.cursor_col,
