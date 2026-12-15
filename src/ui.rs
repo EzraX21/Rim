@@ -53,7 +53,7 @@ fn view(editor: &mut Editor, screen_rows: usize, screen_cols: usize) -> View {
     if editor.cursor_row >= editor.offset_row + rows {
         editor.offset_row = editor.cursor_row + 1 - rows;
     }
-    let cursor_col = display_width_before(editor.buffer.line(editor.cursor_row), editor.cursor_col);
+    let cursor_col = display_width_before(&editor.buffer.line_string(editor.cursor_row), editor.cursor_col);
     if cursor_col < editor.offset_col {
         editor.offset_col = cursor_col;
     }
@@ -87,7 +87,7 @@ impl Terminal {
             if row >= editor.buffer.line_count() {
                 break;
             }
-            let text = editor.buffer.line(row);
+            let text = editor.buffer.line_string(row);
             let matches = editor.search_matches(row);
             let line_highlight = line_bounds.is_some_and(|(from, to)| row >= from && row <= to);
             let block_highlight = block_bounds.filter(|(top, bottom, _, _)| row >= *top && row <= *bottom);
@@ -95,7 +95,7 @@ impl Terminal {
             render_line(
                 &mut self.out,
                 i as u16,
-                text,
+                &text,
                 v.left,
                 v.cols,
                 line_highlight,
@@ -115,7 +115,7 @@ impl Terminal {
             let col = prefix_len + editor.command_line.chars().count();
             (col.min(size.0.saturating_sub(1) as usize) as u16, size.1.saturating_sub(1))
         } else {
-            let cx = display_width_before(editor.buffer.line(editor.cursor_row), editor.cursor_col);
+            let cx = display_width_before(&editor.buffer.line_string(editor.cursor_row), editor.cursor_col);
             (
                 cx.saturating_sub(v.left) as u16,
                 editor.cursor_row.saturating_sub(v.top) as u16,

@@ -884,7 +884,7 @@ impl Editor {
         out.extend(&first[lo..]);
         for row in from.row + 1..to.row {
             out.push('\n');
-            out.push_str(self.buffer.line(row));
+            out.push_str(&self.buffer.line(row).to_string());
         }
         out.push('\n');
         let last: Vec<char> = self.buffer.line(to.row).chars().collect();
@@ -1141,7 +1141,8 @@ impl Editor {
         self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
         let mut joined = count;
         while joined > 0 && self.cursor_row + 1 < self.buffer.line_count() {
-            let next = self.buffer.line(self.cursor_row + 1).trim_start().to_string();
+            let next = self.buffer.line(self.cursor_row + 1).to_string();
+            let next = next.trim_start().to_string();
             let cur_len = self.line_len();
             if cur_len > 0 && !next.is_empty() {
                 self.buffer.insert_str(self.cursor_row, cur_len, " ");
@@ -1390,8 +1391,8 @@ impl Editor {
         let Some(re) = self.search_re.as_ref() else {
             return Vec::new();
         };
-        let line = self.buffer.line(row);
-        re.find_iter(line)
+        let line = self.buffer.line_string(row);
+        re.find_iter(&line)
             .map(|m| {
                 let start_col = line[..m.start()].chars().count();
                 let end_col = line[..m.end()].chars().count();
@@ -1423,11 +1424,11 @@ impl Editor {
             } else {
                 (start + step) % total
             };
-            let line = self.buffer.line(row);
+            let line = self.buffer.line_string(row);
             let found = if step == 0 {
-                let cursor_byte = byte_to_char_start(line, self.cursor_col);
+                let cursor_byte = byte_to_char_start(&line, self.cursor_col);
                 if backwards {
-                    re.find_iter(line)
+                    re.find_iter(&line)
                         .filter(|m| m.start() < cursor_byte)
                         .last()
                         .map(|m| m.start())
@@ -1438,12 +1439,12 @@ impl Editor {
                             .next()
                             .map(char::len_utf8)
                             .unwrap_or(0);
-                    re.find_at(line, after).map(|m| m.start())
+                    re.find_at(&line, after).map(|m| m.start())
                 }
             } else if backwards {
-                re.find_iter(line).last().map(|m| m.start())
+                re.find_iter(&line).last().map(|m| m.start())
             } else {
-                re.find(line).map(|m| m.start())
+                re.find(&line).map(|m| m.start())
             };
             if let Some(byte_idx) = found {
                 let char_col = line[..byte_idx].chars().count();

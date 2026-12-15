@@ -2,47 +2,65 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-fn byte_index(line: &str, char_col: usize) -> usize {
-    line.char_indices()
-        .nth(char_col)
-        .map(|(i, _)| i)
-        .unwrap_or(line.len())
+use ropey::{Rope, RopeSlice};
+
+fn line_bounds(rope: &Rope, row: usize) -> Option<(usize, usize)> {
+    if row >= rope.len_lines() {
+        return None;
+    }
+    let start = rope.line_to_char(row);
+    let mut end = start + rope.line(row).len_chars();
+    if end > start && rope.char(end - 1) == '\n' {
+        end -= 1;
+        if end > start && rope.char(end - 1) == '\r' {
+            end -= 1;
+        }
+    }
+    Some((start, end))
 }
 
 pub struct Buffer {
-    lines: Vec<String>,
+    rope: Rope,
     path: Option<PathBuf>,
     dirty: bool,
 }
 
 impl Buffer {
     pub fn open(path: Option<PathBuf>) -> io::Result<Self> {
-        let (lines, path) = match path {
+        let (rope, path) = match path {
             Some(p) if p.exists() => {
                 let text = fs::read_to_string(&p)?;
-                let mut lines: Vec<String> = text.lines().map(String::from).collect();
-                if lines.is_empty() {
-                    lines.push(String::new());
-                }
-                (lines, Some(p))
+                (Rope::from_str(&text), Some(p))
             }
-            Some(p) => (vec![String::new()], Some(p)),
-            None => (vec![String::new()], None),
+            Some(p) => (Rope::from_str("\n"), Some(p)),
+            None => (Rope::from_str("\n"), None),
         };
 
         Ok(Self {
-            lines,
+            rope,
             path,
             dirty: false,
         })
     }
 
     pub fn line_count(&self) -> usize {
-        self.lines.len()
+        let lines = self.rope.len_lines();
+        if lines > 0 && self.rope.len_chars() > 0 && self.rope.char(self.rope.len_chars() - 1) == '\n' {
+            lines - 1
+        } else {
+            lines
+        }
     }
 
-    pub fn line(&self, row: usize) -> &str {
-        self.lines.get(row).map(String::as_str).unwrap_or("")
+    pub fn line(&self, row: usize) -> RopeSlice<'_> {
+        match line_bounds(&self.rope, row) {
+            Some((start, end)) => self.rope.slice(start..end),
+            None => self.rope.slice(0..0),
+        }
+    }
+
+    pub fn line_string(&self, row: usize) -> String {
+        self.line(row).to_string()
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -54,110 +72,143 @@ impl Buffer {
     }
 
     pub fn clone_lines(&self) -> Vec<String> {
-        self.lines.clone()
+        (0..self.line_count()).map(|row| self.line_string(row)).collect()
     }
 
     pub fn restore(&mut self, lines: Vec<String>, dirty: bool) {
-        self.lines = lines;
+        let mut text = lines.join("\n");
+        text.push('\n');
+        self.rope = Rope::from_str(&text);
         self.dirty = dirty;
     }
 
+    fn char_at(&self, row: usize, char_col: usize) -> Option<usize> {
+        let (start, end) = line_bounds(&self.rope, row)?;
+        let len = end - start;
+        Some(start + char_col.min(len))
+    }
+
     pub fn insert_char(&mut self, row: usize, char_col: usize, ch: char) {
-        let Some(line) = self.lines.get_mut(row) else {
+        let Some(at) = self.char_at(row, char_col) else {
             return;
         };
-        let at = byte_index(line, char_col);
-        line.insert(at, ch);
+        self.rope.insert_char(at, ch);
         self.dirty = true;
     }
 
     pub fn delete_char_before(&mut self, row: usize, char_col: usize) -> Option<(usize, usize)> {
-        let Some(line) = self.lines.get_mut(row) else {
-            return None;
-        };
+        let (start, end) = line_bounds(&self.rope, row)?;
         if char_col > 0 {
-            let at = byte_index(line, char_col - 1);
-            line.remove(at);
-            self.dirty = true;
-            Some((row, char_col - 1))
-        } else if row > 0 {
-            let removed = self.lines.remove(row);
-            let prev = row - 1;
-            let prev_len = self.lines[prev].chars().count();
-            self.lines[prev].push_str(&removed);
-            self.dirty = true;
-            Some((prev, prev_len))
-        } else {
-            None
+            let at = start + (char_col - 1).min(end - start);
+            if at < end {
+                self.rope.remove(at..at + 1);
+                self.dirty = true;
+                return Some((row, char_col - 1));
+            }
         }
+        if row > 0 {
+            let (prev_start, prev_end) = line_bounds(&self.rope, row - 1)?;
+            let prev_len = prev_end - prev_start;
+            self.rope.remove(prev_end..prev_end + 1);
+            self.dirty = true;
+            return Some((row - 1, prev_len));
+        }
+        None
     }
 
     pub fn delete_char_at(&mut self, row: usize, char_col: usize) {
-        let Some(line) = self.lines.get_mut(row) else {
+        let Some((start, end)) = line_bounds(&self.rope, row) else {
             return;
         };
-        let char_len = line.chars().count();
-        if char_col < char_len {
-            let at = byte_index(line, char_col);
-            line.remove(at);
+        if char_col < end - start {
+            let at = start + char_col;
+            self.rope.remove(at..at + 1);
             self.dirty = true;
-        } else if row + 1 < self.lines.len() {
-            let next = self.lines.remove(row + 1);
-            self.lines[row].push_str(&next);
+        } else if row + 1 < self.line_count() {
+            self.rope.remove(end..end + 1);
             self.dirty = true;
         }
     }
 
     pub fn split_line(&mut self, row: usize, char_col: usize) {
-        let Some(line) = self.lines.get_mut(row) else {
+        let Some((start, end)) = line_bounds(&self.rope, row) else {
             return;
         };
-        let at = byte_index(line, char_col);
-        let tail = line.split_off(at);
-        self.lines.insert(row + 1, tail);
+        let at = start + char_col.min(end - start);
+        self.rope.insert_char(at, '\n');
         self.dirty = true;
     }
 
     pub fn insert_str(&mut self, row: usize, char_col: usize, text: &str) {
-        let Some(line) = self.lines.get_mut(row) else {
+        let Some(at) = self.char_at(row, char_col) else {
             return;
         };
-        let at = byte_index(line, char_col);
-        line.insert_str(at, text);
+        self.rope.insert(at, text);
         self.dirty = true;
     }
 
     pub fn insert_lines(&mut self, row: usize, new_lines: &[String]) {
-        let row = row.min(self.lines.len());
-        for (i, line) in new_lines.iter().enumerate() {
-            self.lines.insert(row + i, line.clone());
+        let row = row.min(self.line_count());
+        let at = match row {
+            0 => 0,
+            _ => match line_bounds(&self.rope, row) {
+                Some((start, _)) => start,
+                None => self.rope.len_chars(),
+            },
+        };
+        let mut block = new_lines.join("\n");
+        block.push('\n');
+        if row == self.line_count() && at > 0 && self.rope.char(at - 1) != '\n' {
+            self.rope.insert_char(at, '\n');
+            self.rope.insert(at + 1, &block);
+        } else {
+            self.rope.insert(at, &block);
         }
         self.dirty = true;
     }
 
     pub fn set_line(&mut self, row: usize, text: String) {
-        let row = row.min(self.lines.len());
-        if row == self.lines.len() {
-            self.lines.push(text);
-        } else {
-            self.lines[row] = text;
+        let row = row.min(self.line_count());
+        if row == self.line_count() {
+            self.append_line(text);
+            return;
         }
+        let Some((start, end)) = line_bounds(&self.rope, row) else {
+            return;
+        };
+        self.rope.remove(start..end);
+        self.rope.insert(start, &text);
         self.dirty = true;
     }
 
     pub fn append_line(&mut self, text: String) {
-        self.lines.push(text);
+        if self.rope.len_chars() > 0 && self.rope.char(self.rope.len_chars() - 1) != '\n' {
+            self.rope.insert_char(self.rope.len_chars(), '\n');
+        }
+        self.rope.insert(self.rope.len_chars(), &text);
+        self.rope.insert_char(self.rope.len_chars(), '\n');
         self.dirty = true;
     }
 
     pub fn delete_line(&mut self, row: usize) {
-        if self.lines.len() <= 1 {
-            if let Some(line) = self.lines.first_mut() {
-                line.clear();
+        if self.line_count() <= 1 {
+            if let Some((start, end)) = line_bounds(&self.rope, 0) {
+                self.rope.remove(start..end);
             }
-        } else if row < self.lines.len() {
-            self.lines.remove(row);
+            self.dirty = true;
+            return;
         }
+        let Some((start, end)) = line_bounds(&self.rope, row) else {
+            return;
+        };
+        let remove_end = if end < self.rope.len_chars() && self.rope.char(end) == '\n' {
+            end + 1
+        } else if end < self.rope.len_chars() && self.rope.char(end) == '\r' {
+            (end + 2).min(self.rope.len_chars())
+        } else {
+            end
+        };
+        self.rope.remove(start..remove_end);
         self.dirty = true;
     }
 
@@ -169,8 +220,10 @@ impl Buffer {
         let Some(path) = self.path.clone() else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no file name"));
         };
-        let mut text = self.lines.join("\n");
-        text.push('\n');
+        let mut text = self.rope.to_string();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
         fs::write(path, text)?;
         self.dirty = false;
         Ok(())
@@ -183,10 +236,9 @@ mod tests {
 
     fn buf_with(text: &str) -> Buffer {
         let mut b = Buffer::open(None).unwrap();
-        b.lines = text.lines().map(String::from).collect();
-        if b.lines.is_empty() {
-            b.lines.push(String::new());
-        }
+        let mut joined = text.to_string();
+        joined.push('\n');
+        b.rope = Rope::from_str(&joined);
         b
     }
 
@@ -194,21 +246,21 @@ mod tests {
     fn insert_and_split() {
         let mut b = buf_with("hello");
         b.insert_char(0, 5, '!');
-        assert_eq!(b.line(0), "hello!");
+        assert_eq!(b.line_string(0), "hello!");
         b.split_line(0, 3);
-        assert_eq!(b.line(0), "hel");
-        assert_eq!(b.line(1), "lo!");
+        assert_eq!(b.line_string(0), "hel");
+        assert_eq!(b.line_string(1), "lo!");
     }
 
     #[test]
     fn multibyte_columns() {
         let mut b = buf_with("你好世界");
         b.insert_char(0, 2, '!');
-        assert_eq!(b.line(0), "你好!世界");
+        assert_eq!(b.line_string(0), "你好!世界");
         b.delete_char_at(0, 2);
-        assert_eq!(b.line(0), "你好世界");
+        assert_eq!(b.line_string(0), "你好世界");
         b.delete_char_before(0, 2);
-        assert_eq!(b.line(0), "你世界");
+        assert_eq!(b.line_string(0), "你世界");
     }
 
     #[test]
@@ -216,7 +268,7 @@ mod tests {
         let mut b = buf_with("ab\ncd");
         assert_eq!(b.delete_char_before(1, 0), Some((0, 2)));
         assert_eq!(b.line_count(), 1);
-        assert_eq!(b.line(0), "abcd");
+        assert_eq!(b.line_string(0), "abcd");
     }
 
     #[test]
@@ -224,7 +276,7 @@ mod tests {
         let mut b = buf_with("ab\ncd");
         b.delete_char_at(0, 2);
         assert_eq!(b.line_count(), 1);
-        assert_eq!(b.line(0), "abcd");
+        assert_eq!(b.line_string(0), "abcd");
     }
 
     #[test]
@@ -240,9 +292,9 @@ mod tests {
         let mut b = buf_with("one\ntwo");
         b.delete_line(0);
         assert_eq!(b.line_count(), 1);
-        assert_eq!(b.line(0), "two");
+        assert_eq!(b.line_string(0), "two");
         b.delete_line(0);
         assert_eq!(b.line_count(), 1);
-        assert_eq!(b.line(0), "");
+        assert_eq!(b.line_string(0), "");
     }
 }
