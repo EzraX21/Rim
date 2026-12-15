@@ -2,6 +2,7 @@ use std::io;
 use std::io::Write;
 
 use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
     LeaveAlternateScreen,
@@ -9,7 +10,7 @@ use crossterm::terminal::{
 use crossterm::{execute, queue};
 use unicode_width::UnicodeWidthChar;
 
-use crate::editor::{Editor, Mode};
+use crate::editor::{Editor, Mode, Pos};
 
 pub struct Terminal {
     out: io::Stdout,
@@ -26,6 +27,13 @@ pub fn restore(term: &mut Terminal) -> io::Result<()> {
     execute!(term.out, Show, LeaveAlternateScreen)?;
     disable_raw_mode()?;
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Highlight {
+    Normal,
+    Selection,
+    Search,
 }
 
 struct View {
@@ -45,11 +53,12 @@ fn view(editor: &mut Editor, screen_rows: usize, screen_cols: usize) -> View {
     if editor.cursor_row >= editor.offset_row + rows {
         editor.offset_row = editor.cursor_row + 1 - rows;
     }
-    if editor.cursor_col < editor.offset_col {
-        editor.offset_col = editor.cursor_col;
+    let cursor_col = display_width_before(editor.buffer.line(editor.cursor_row), editor.cursor_col);
+    if cursor_col < editor.offset_col {
+        editor.offset_col = cursor_col;
     }
-    if editor.cursor_col >= editor.offset_col + cols {
-        editor.offset_col = editor.cursor_col + 1 - cols;
+    if cursor_col >= editor.offset_col + cols {
+        editor.offset_col = cursor_col + 1 - cols;
     }
 
     View {
@@ -69,107 +78,35 @@ impl Terminal {
 
         queue!(self.out, Clear(ClearType::All), MoveTo(0, 0))?;
 
+        let block_bounds = editor.visual_block_bounds();
+        let line_bounds = editor.visual_line_bounds();
+        let char_bounds = editor.visual_bounds();
+
         for i in 0..v.rows {
             let row = v.top + i;
             if row >= editor.buffer.line_count() {
                 break;
             }
             let text = editor.buffer.line(row);
-            let visible = slice_cols(text, v.left, v.cols);
-            if let Some((top, bottom, left, right)) = editor.visual_block_bounds() {
-                if row >= top && row <= bottom {
-                    let line_chars = text.chars().count();
-                    let lo = left.min(line_chars);
-                    let hi = (right + 1).min(line_chars);
-                    let prefix: String = text.chars().skip(v.left).take(lo.saturating_sub(v.left)).collect();
-                    let selected: String = text.chars().skip(lo.max(v.left)).take(hi.saturating_sub(lo.max(v.left))).collect();
-                    let suffix: String = text.chars().skip(hi).take(v.cols.saturating_sub(hi.saturating_sub(v.left))).collect();
-                    queue!(self.out, MoveTo(0, i as u16), crossterm::style::Print(prefix))?;
-                    queue!(
-                        self.out,
-                        crossterm::style::SetAttribute(crossterm::style::Attribute::Reverse),
-                        crossterm::style::Print(selected),
-                        crossterm::style::SetAttribute(crossterm::style::Attribute::NoReverse),
-                        crossterm::style::Print(suffix)
-                    )?;
-                    continue;
-                }
-            }
-            if let Some((from_row, to_row)) = editor.visual_line_bounds() {
-                if row >= from_row && row <= to_row {
-                    queue!(
-                        self.out,
-                        MoveTo(0, i as u16),
-                        crossterm::style::SetAttribute(crossterm::style::Attribute::Reverse),
-                        crossterm::style::Print(visible),
-                        crossterm::style::SetAttribute(crossterm::style::Attribute::NoReverse)
-                    )?;
-                    continue;
-                }
-            }
-            if let Some((sel_from, sel_to)) = editor.visual_bounds() {
-                if row >= sel_from.row && row <= sel_to.row {
-                    let line_chars = text.chars().count();
-                    let lo = if row == sel_from.row {
-                        sel_from.col
-                    } else {
-                        0
-                    };
-                    let hi = if row == sel_to.row {
-                        (sel_to.col + 1).min(line_chars)
-                    } else {
-                        line_chars
-                    };
-                    let prefix: String = text.chars().skip(v.left).take(lo.saturating_sub(v.left)).collect();
-                    let selected: String = text.chars().skip(lo.max(v.left)).take(hi.saturating_sub(lo.max(v.left))).collect();
-                    let suffix: String = text.chars().skip(hi).take(v.cols.saturating_sub(hi.saturating_sub(v.left))).collect();
-                    queue!(self.out, MoveTo(0, i as u16), crossterm::style::Print(prefix))?;
-                    queue!(
-                        self.out,
-                        crossterm::style::SetAttribute(crossterm::style::Attribute::Reverse),
-                        crossterm::style::Print(selected),
-                        crossterm::style::SetAttribute(crossterm::style::Attribute::NoReverse),
-                        crossterm::style::Print(suffix)
-                    )?;
-                    continue;
-                }
-            }
             let matches = editor.search_matches(row);
-            if !matches.is_empty() {
-                let chars: Vec<char> = text.chars().collect();
-                let view_end = v.left + v.cols;
-                let mut col = v.left;
-                for (start, end) in matches {
-                    if end <= col || start >= view_end {
-                        continue;
-                    }
-                    let lo = start.max(col).min(chars.len());
-                    let hi = end.min(view_end).min(chars.len());
-                    let plain: String = chars[col.min(chars.len())..lo].iter().collect();
-                    let hit: String = chars[lo..hi].iter().collect();
-                    queue!(
-                        self.out,
-                        MoveTo((col - v.left) as u16, i as u16),
-                        crossterm::style::Print(plain),
-                        crossterm::style::SetBackgroundColor(crossterm::style::Color::DarkYellow),
-                        crossterm::style::Print(hit),
-                        crossterm::style::ResetColor
-                    )?;
-                    col = hi;
-                }
-                if col < view_end.min(chars.len()) {
-                    let rest: String = chars[col..view_end.min(chars.len())].iter().collect();
-                    queue!(self.out, MoveTo((col - v.left) as u16, i as u16), crossterm::style::Print(rest))?;
-                }
-                continue;
-            }
-            queue!(self.out, MoveTo(0, i as u16), crossterm::style::Print(visible))?;
+            let line_highlight = line_bounds.is_some_and(|(from, to)| row >= from && row <= to);
+            let block_highlight = block_bounds.filter(|(top, bottom, _, _)| row >= *top && row <= *bottom);
+            let char_highlight = char_bounds.filter(|(from, to)| row >= from.row && row <= to.row);
+            render_line(
+                &mut self.out,
+                i as u16,
+                text,
+                v.left,
+                v.cols,
+                line_highlight,
+                block_highlight,
+                char_highlight,
+                &matches,
+            )?;
         }
 
         self.draw_status(editor, size.1.saturating_sub(1), size.0)?;
 
-        let cx = editor.cursor_col.saturating_sub(v.left) as u16;
-        let cy = editor.cursor_row.saturating_sub(v.top) as u16;
         let (cx, cy) = if matches!(editor.mode, Mode::Command | Mode::Search | Mode::Prompt) {
             let prefix_len = match editor.mode {
                 Mode::Prompt => 10,
@@ -178,7 +115,11 @@ impl Terminal {
             let col = prefix_len + editor.command_line.chars().count();
             (col.min(size.0.saturating_sub(1) as usize) as u16, size.1.saturating_sub(1))
         } else {
-            (cx, cy)
+            let cx = display_width_before(editor.buffer.line(editor.cursor_row), editor.cursor_col);
+            (
+                cx.saturating_sub(v.left) as u16,
+                editor.cursor_row.saturating_sub(v.top) as u16,
+            )
         };
         queue!(self.out, MoveTo(cx, cy), Show)?;
         self.out.flush()?;
@@ -197,9 +138,9 @@ impl Terminal {
             queue!(
                 self.out,
                 MoveTo(0, y),
-                crossterm::style::SetAttribute(crossterm::style::Attribute::Reverse),
-                crossterm::style::Print(line),
-                crossterm::style::SetAttribute(crossterm::style::Attribute::NoReverse)
+                SetAttribute(Attribute::Reverse),
+                Print(line),
+                SetAttribute(Attribute::NoReverse)
             )?;
             return Ok(());
         }
@@ -232,30 +173,124 @@ impl Terminal {
         queue!(
             self.out,
             MoveTo(0, y),
-            crossterm::style::SetAttribute(crossterm::style::Attribute::Reverse),
-            crossterm::style::Print(line),
-            crossterm::style::SetAttribute(crossterm::style::Attribute::NoReverse)
+            SetAttribute(Attribute::Reverse),
+            Print(line),
+            SetAttribute(Attribute::NoReverse)
         )?;
         Ok(())
     }
 }
 
-fn slice_cols(text: &str, left: usize, width: usize) -> String {
-    let mut out = String::new();
-    let mut col = 0;
-    let mut taken = 0;
-    for ch in text.chars() {
-        let w = ch.width().unwrap_or(0);
-        if col + w <= left {
-            col += w;
-            continue;
+fn display_width_before(text: &str, char_col: usize) -> usize {
+    text.chars()
+        .take(char_col)
+        .map(|ch| ch.width().unwrap_or(0))
+        .sum()
+}
+
+fn char_in_char_selection(row: usize, col: usize, from: Pos, to: Pos) -> bool {
+    if from.row == to.row {
+        return row == from.row && col >= from.col && col <= to.col;
+    }
+    if row < from.row || row > to.row {
+        return false;
+    }
+    if row == from.row {
+        return col >= from.col;
+    }
+    if row == to.row {
+        return col <= to.col;
+    }
+    true
+}
+
+fn highlight_for(
+    row: usize,
+    col: usize,
+    line_highlight: bool,
+    block_highlight: Option<(usize, usize, usize, usize)>,
+    char_highlight: Option<(Pos, Pos)>,
+    matches: &[(usize, usize)],
+) -> Highlight {
+    if line_highlight {
+        return Highlight::Selection;
+    }
+    if block_highlight.is_some_and(|(_, _, left, right)| col >= left && col <= right) {
+        return Highlight::Selection;
+    }
+    if char_highlight.is_some_and(|(from, to)| char_in_char_selection(row, col, from, to)) {
+        return Highlight::Selection;
+    }
+    if matches.iter().any(|(start, end)| col >= *start && col < *end) {
+        return Highlight::Search;
+    }
+    Highlight::Normal
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_line(
+    out: &mut io::Stdout,
+    screen_row: u16,
+    text: &str,
+    left: usize,
+    width: usize,
+    line_highlight: bool,
+    block_highlight: Option<(usize, usize, usize, usize)>,
+    char_highlight: Option<(Pos, Pos)>,
+    matches: &[(usize, usize)],
+) -> io::Result<()> {
+    let row = screen_row as usize;
+    let view_end = left + width;
+    let mut cell = 0usize;
+    let mut cursor = 0usize;
+    let mut current: Option<Highlight> = None;
+    let mut buf = String::new();
+
+    queue!(out, MoveTo(0, screen_row))?;
+
+    let flush = |out: &mut io::Stdout, current: &mut Option<Highlight>, buf: &mut String| -> io::Result<()> {
+        if let Some(highlight) = current.take() {
+            match highlight {
+                Highlight::Normal => {}
+                Highlight::Selection => queue!(out, SetAttribute(Attribute::Reverse))?,
+                Highlight::Search => queue!(out, SetBackgroundColor(Color::DarkYellow))?,
+            }
+            queue!(out, Print(std::mem::take(buf)))?;
+            match highlight {
+                Highlight::Normal => {}
+                Highlight::Selection => queue!(out, SetAttribute(Attribute::NoReverse))?,
+                Highlight::Search => queue!(out, ResetColor)?,
+            }
         }
-        if taken + w > width {
+        Ok(())
+    };
+
+    for (index, ch) in text.chars().enumerate() {
+        let w = ch.width().unwrap_or(0);
+        if cell >= view_end {
             break;
         }
-        out.push(ch);
-        taken += w;
-        col += w;
+        if cell + w <= left {
+            cell += w;
+            continue;
+        }
+        let highlight = highlight_for(
+            row,
+            index,
+            line_highlight,
+            block_highlight,
+            char_highlight,
+            matches,
+        );
+        if current != Some(highlight) {
+            flush(out, &mut current, &mut buf)?;
+            current = Some(highlight);
+        }
+        buf.push(ch);
+        cursor = cell + w;
+        cell += w;
     }
-    out
+    flush(out, &mut current, &mut buf)?;
+    let _ = cursor;
+    Ok(())
 }
