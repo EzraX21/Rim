@@ -92,6 +92,11 @@ pub struct Editor {
     visual_anchor: Option<Pos>,
     pending_plugin_command: Option<(String, String)>,
     pending_events: Vec<(String, Option<String>)>,
+    recording: Option<char>,
+    macro_buffer: Vec<Key>,
+    macros: std::collections::HashMap<char, Vec<Key>>,
+    last_macro: Option<char>,
+    replaying: bool,
 }
 
 #[derive(Default)]
@@ -102,6 +107,8 @@ struct Pending {
     op_count: Option<usize>,
     r: bool,
     reg: bool,
+    q: bool,
+    at: bool,
 }
 
 impl Editor {
@@ -130,12 +137,30 @@ impl Editor {
             visual_anchor: None,
             pending_plugin_command: None,
             pending_events: Vec::new(),
+            recording: None,
+            macro_buffer: Vec::new(),
+            macros: std::collections::HashMap::new(),
+            last_macro: None,
+            replaying: false,
         })
     }
 
     pub fn handle_key(&mut self, key: Key) {
         let before = self.mode;
         self.queue_event_with("key", &key_label(key));
+        let stop_key = self.mode == Mode::Normal
+            && key == Key::Char('q')
+            && self.recording.is_some()
+            && self.pending.count.is_none()
+            && !self.pending.g
+            && !self.pending.r
+            && !self.pending.reg
+            && !self.pending.q
+            && !self.pending.at
+            && self.pending.op.is_none();
+        if self.recording.is_some() && !self.replaying && !stop_key {
+            self.macro_buffer.push(key);
+        }
         match self.mode {
             Mode::Normal => self.handle_normal(key),
             Mode::Insert => self.handle_insert(key),
@@ -492,6 +517,28 @@ impl Editor {
             return;
         }
 
+        if std::mem::take(&mut self.pending.q) {
+            if let Key::Char(ch) = key {
+                self.start_recording(ch);
+            }
+            return;
+        }
+
+        if std::mem::take(&mut self.pending.at) {
+            match key {
+                Key::Char('@') => {
+                    if let Some(reg) = self.last_macro {
+                        self.replay_macro(reg, count.unwrap_or(1));
+                    } else {
+                        self.status = "no previous macro".to_string();
+                    }
+                }
+                Key::Char(ch) => self.replay_macro(ch, count.unwrap_or(1)),
+                _ => {}
+            }
+            return;
+        }
+
         if let Some(op) = self.pending.op {
             self.handle_operator_key(op, key, count);
             return;
@@ -504,6 +551,20 @@ impl Editor {
 
         if key == Key::Char('"') {
             self.pending.reg = true;
+            return;
+        }
+
+        if key == Key::Char('q') {
+            if let Some(reg) = self.recording.take() {
+                self.finish_recording(reg);
+            } else {
+                self.pending.q = true;
+            }
+            return;
+        }
+
+        if key == Key::Char('@') {
+            self.pending.at = true;
             return;
         }
 
@@ -624,6 +685,44 @@ impl Editor {
             Key::PageDown => self.page_move(1),
             _ => {}
         }
+    }
+
+    fn start_recording(&mut self, reg: char) {
+        if reg.is_ascii_uppercase() {
+            let lower = reg.to_ascii_lowercase();
+            let existing = self.macros.get(&lower).cloned().unwrap_or_default();
+            self.macro_buffer = existing;
+            self.recording = Some(lower);
+        } else {
+            self.macro_buffer.clear();
+            self.recording = Some(reg);
+        }
+        self.status = format!("recording @{reg}");
+    }
+
+    fn finish_recording(&mut self, reg: char) {
+        let keys = std::mem::take(&mut self.macro_buffer);
+        self.macros.insert(reg, keys);
+        self.last_macro = Some(reg);
+        self.status = String::new();
+    }
+
+    fn replay_macro(&mut self, reg: char, count: usize) {
+        let Some(keys) = self.macros.get(&reg).cloned() else {
+            self.status = format!("macro @{reg} is not defined");
+            return;
+        };
+        if keys.is_empty() {
+            return;
+        }
+        self.last_macro = Some(reg);
+        self.replaying = true;
+        for _ in 0..count {
+            for key in &keys {
+                self.handle_key(*key);
+            }
+        }
+        self.replaying = false;
     }
 
     fn begin_operator(&mut self, op: Operator, count: Option<usize>) {
