@@ -111,6 +111,51 @@ impl PluginHost {
 
         let editor = Rc::clone(&self.editor);
         vim.set(
+            "set_line",
+            self.lua.create_function(move |_, (row, text): (usize, String)| {
+                editor.borrow_mut().buffer.set_line(row, text);
+                Ok(())
+            })?,
+        )?;
+
+        let editor = Rc::clone(&self.editor);
+        vim.set(
+            "append_line",
+            self.lua.create_function(move |_, text: String| {
+                editor.borrow_mut().buffer.append_line(text);
+                Ok(())
+            })?,
+        )?;
+
+        let editor = Rc::clone(&self.editor);
+        vim.set(
+            "delete_line",
+            self.lua.create_function(move |_, row: usize| {
+                editor.borrow_mut().buffer.delete_line(row);
+                Ok(())
+            })?,
+        )?;
+
+        let editor = Rc::clone(&self.editor);
+        vim.set(
+            "set_mode",
+            self.lua.create_function(move |_, mode: String| {
+                let parsed = match mode.as_str() {
+                    "normal" => Mode::Normal,
+                    "insert" => Mode::Insert,
+                    "visual" => Mode::Visual,
+                    "visual_line" => Mode::VisualLine,
+                    _ => {
+                        return Err(mlua::Error::external(format!("unknown mode: {mode}")));
+                    }
+                };
+                editor.borrow_mut().mode = parsed;
+                Ok(())
+            })?,
+        )?;
+
+        let editor = Rc::clone(&self.editor);
+        vim.set(
             "exec",
             self.lua.create_function(move |_, cmd: String| {
                 editor.borrow_mut().execute_command(&cmd);
@@ -134,11 +179,36 @@ impl PluginHost {
             })?,
         )?;
 
+        vim.set(
+            "on",
+            self.lua.create_function(|lua, (event, func): (String, Function)| {
+                let registry: Table = match lua.named_registry_value("events") {
+                    Ok(t) => t,
+                    Err(_) => {
+                        let t = lua.create_table()?;
+                        lua.set_named_registry_value("events", t.clone())?;
+                        t
+                    }
+                };
+                let list: Table = match registry.get(event.as_str()) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        let t = lua.create_table()?;
+                        registry.set(event.as_str(), t.clone())?;
+                        t
+                    }
+                };
+                let len = list.raw_len();
+                list.set(len + 1, func)?;
+                Ok(())
+            })?,
+        )?;
+
         self.lua.globals().set("vim", vim)?;
         Ok(())
     }
 
-    pub fn run_command(&self, name: &str) -> mlua::Result<bool> {
+    pub fn run_command(&self, name: &str, args: &str) -> mlua::Result<bool> {
         let registry: Table = match self.lua.named_registry_value("commands") {
             Ok(t) => t,
             Err(_) => return Ok(false),
@@ -146,11 +216,27 @@ impl PluginHost {
         let func: Value = registry.get(name)?;
         match func {
             Value::Function(f) => {
-                f.call::<()>(())?;
+                f.call::<()>(args.to_string())?;
                 Ok(true)
             }
             _ => Ok(false),
         }
+    }
+
+    pub fn fire_event(&self, event: &str) -> mlua::Result<()> {
+        let registry: Table = match self.lua.named_registry_value("events") {
+            Ok(t) => t,
+            Err(_) => return Ok(()),
+        };
+        let list: Value = registry.get(event)?;
+        let Value::Table(list) = list else {
+            return Ok(());
+        };
+        for func in list.sequence_values::<Function>() {
+            let func = func?;
+            func.call::<()>(())?;
+        }
+        Ok(())
     }
 
     pub fn load_plugin(&self, path: &Path) -> mlua::Result<()> {

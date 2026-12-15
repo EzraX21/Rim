@@ -135,6 +135,21 @@ impl Buffer {
         self.dirty = true;
     }
 
+    pub fn set_line(&mut self, row: usize, text: String) {
+        let row = row.min(self.lines.len());
+        if row == self.lines.len() {
+            self.lines.push(text);
+        } else {
+            self.lines[row] = text;
+        }
+        self.dirty = true;
+    }
+
+    pub fn append_line(&mut self, text: String) {
+        self.lines.push(text);
+        self.dirty = true;
+    }
+
     pub fn delete_line(&mut self, row: usize) {
         if self.lines.len() <= 1 {
             if let Some(line) = self.lines.first_mut() {

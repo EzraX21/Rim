@@ -63,7 +63,8 @@ pub struct Editor {
     register: Option<Register>,
     last_search: String,
     visual_anchor: Option<Pos>,
-    pending_plugin_command: Option<String>,
+    pending_plugin_command: Option<(String, String)>,
+    pending_events: Vec<String>,
 }
 
 #[derive(Default)]
@@ -92,6 +93,7 @@ impl Editor {
             last_search: String::new(),
             visual_anchor: None,
             pending_plugin_command: None,
+            pending_events: Vec::new(),
         })
     }
 
@@ -106,8 +108,16 @@ impl Editor {
         }
     }
 
-    pub fn take_plugin_command(&mut self) -> Option<String> {
+    pub fn take_plugin_command(&mut self) -> Option<(String, String)> {
         self.pending_plugin_command.take()
+    }
+
+    pub fn take_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    pub fn queue_event(&mut self, name: &str) {
+        self.pending_events.push(name.to_string());
     }
 
     pub fn is_done(&self) -> bool {
@@ -723,7 +733,13 @@ impl Editor {
                 }
             }
             "" => {}
-            other => self.pending_plugin_command = Some(other.to_string()),
+            other => {
+                let (name, args) = match other.split_once(char::is_whitespace) {
+                    Some((n, a)) => (n.to_string(), a.trim().to_string()),
+                    None => (other.to_string(), String::new()),
+                };
+                self.pending_plugin_command = Some((name, args));
+            }
         }
     }
 
@@ -1030,7 +1046,10 @@ impl Editor {
     fn save(&mut self) {
         self.history.seal();
         match self.buffer.save() {
-            Ok(()) => self.status = "saved".to_string(),
+            Ok(()) => {
+                self.status = "saved".to_string();
+                self.queue_event("save");
+            }
             Err(e) => self.status = format!("save failed: {e}"),
         }
     }
@@ -1051,13 +1070,18 @@ fn event_loop(
     while !editor.borrow().is_done() {
         terminal.draw(&mut editor.borrow_mut())?;
         let key = input::read_key()?;
-        let command = {
+        let (command, events) = {
             let mut e = editor.borrow_mut();
             e.handle_key(key);
-            e.take_plugin_command()
+            (e.take_plugin_command(), e.take_events())
         };
-        if let Some(name) = command {
-            if let Err(e) = host.run_command(&name) {
+        if let Some((name, args)) = command {
+            if let Err(e) = host.run_command(&name, &args) {
+                editor.borrow_mut().status = format!("plugin error: {e}");
+            }
+        }
+        for event in events {
+            if let Err(e) = host.fire_event(&event) {
                 editor.borrow_mut().status = format!("plugin error: {e}");
             }
         }
