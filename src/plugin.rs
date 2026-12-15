@@ -226,7 +226,7 @@ impl PluginHost {
         }
     }
 
-    pub fn fire_event(&self, event: &str) -> mlua::Result<()> {
+    pub fn fire_event(&self, event: &str, data: Option<&str>) -> mlua::Result<()> {
         let registry: Table = match self.lua.named_registry_value("events") {
             Ok(t) => t,
             Err(_) => return Ok(()),
@@ -237,7 +237,14 @@ impl PluginHost {
         };
         for func in list.sequence_values::<Function>() {
             let func = func?;
-            func.call::<()>(())?;
+            match data {
+                Some(data) => {
+                    func.call::<()>(data.to_string())?;
+                }
+                None => {
+                    func.call::<()>(())?;
+                }
+            }
         }
         Ok(())
     }

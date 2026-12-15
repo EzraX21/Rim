@@ -91,7 +91,7 @@ pub struct Editor {
     pub search_highlight: bool,
     visual_anchor: Option<Pos>,
     pending_plugin_command: Option<(String, String)>,
-    pending_events: Vec<String>,
+    pending_events: Vec<(String, Option<String>)>,
 }
 
 #[derive(Default)]
@@ -134,6 +134,8 @@ impl Editor {
     }
 
     pub fn handle_key(&mut self, key: Key) {
+        let before = self.mode;
+        self.queue_event_with("key", &key_label(key));
         match self.mode {
             Mode::Normal => self.handle_normal(key),
             Mode::Insert => self.handle_insert(key),
@@ -143,6 +145,9 @@ impl Editor {
             Mode::VisualLine => self.handle_visual_line(key),
             Mode::VisualBlock => self.handle_visual_block(key),
             Mode::Prompt => self.handle_prompt(key),
+        }
+        if self.mode != before {
+            self.queue_event_with("mode_change", mode_name(self.mode));
         }
     }
 
@@ -313,12 +318,17 @@ impl Editor {
         self.pending_plugin_command.take()
     }
 
-    pub fn take_events(&mut self) -> Vec<String> {
+    pub fn take_events(&mut self) -> Vec<(String, Option<String>)> {
         std::mem::take(&mut self.pending_events)
     }
 
     pub fn queue_event(&mut self, name: &str) {
-        self.pending_events.push(name.to_string());
+        self.pending_events.push((name.to_string(), None));
+    }
+
+    pub fn queue_event_with(&mut self, name: &str, data: &str) {
+        self.pending_events
+            .push((name.to_string(), Some(data.to_string())));
     }
 
     pub fn is_done(&self) -> bool {
@@ -1066,6 +1076,22 @@ impl Editor {
                     self.should_quit = true;
                 }
             }
+            other if other.starts_with("w ") || other.starts_with("wq ") => {
+                let (is_quit, path) = if let Some(p) = other.strip_prefix("wq ") {
+                    (true, p.trim())
+                } else {
+                    (false, other.strip_prefix("w ").unwrap_or("").trim())
+                };
+                if path.is_empty() {
+                    self.status = "E32: no file name".to_string();
+                } else {
+                    self.buffer.set_path(PathBuf::from(path));
+                    self.save();
+                    if is_quit && !self.buffer.is_dirty() {
+                        self.should_quit = true;
+                    }
+                }
+            }
             "noh" | "nohlsearch" => {
                 self.search_highlight = false;
             }
@@ -1577,6 +1603,9 @@ fn event_loop(
     terminal: &mut ui::Terminal,
     host: Rc<PluginHost>,
 ) -> io::Result<()> {
+    if let Err(e) = host.fire_event("open", None) {
+        editor.borrow_mut().status = format!("plugin error: {e}");
+    }
     while !editor.borrow().is_done() {
         terminal.draw(&mut editor.borrow_mut())?;
         let key = input::read_key()?;
@@ -1590,13 +1619,46 @@ fn event_loop(
                 editor.borrow_mut().status = format!("plugin error: {e}");
             }
         }
-        for event in events {
-            if let Err(e) = host.fire_event(&event) {
+        for (event, data) in events {
+            if let Err(e) = host.fire_event(&event, data.as_deref()) {
                 editor.borrow_mut().status = format!("plugin error: {e}");
             }
         }
     }
     Ok(())
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Normal => "normal",
+        Mode::Insert => "insert",
+        Mode::Command => "command",
+        Mode::Search => "search",
+        Mode::Visual => "visual",
+        Mode::VisualLine => "visual_line",
+        Mode::VisualBlock => "visual_block",
+        Mode::Prompt => "prompt",
+    }
+}
+
+fn key_label(key: Key) -> String {
+    match key {
+        Key::Char(ch) => ch.to_string(),
+        Key::Ctrl(ch) => format!("<C-{ch}>"),
+        Key::Enter => "<CR>".to_string(),
+        Key::Backspace => "<BS>".to_string(),
+        Key::Delete => "<Del>".to_string(),
+        Key::Esc => "<Esc>".to_string(),
+        Key::Up => "<Up>".to_string(),
+        Key::Down => "<Down>".to_string(),
+        Key::Left => "<Left>".to_string(),
+        Key::Right => "<Right>".to_string(),
+        Key::Home => "<Home>".to_string(),
+        Key::End => "<End>".to_string(),
+        Key::PageUp => "<PageUp>".to_string(),
+        Key::PageDown => "<PageDown>".to_string(),
+        Key::Tab => "<Tab>".to_string(),
+    }
 }
 
 fn byte_to_char_start(line: &str, char_col: usize) -> usize {
