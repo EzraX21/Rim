@@ -212,7 +212,7 @@ impl Editor {
             Key::Char('h') | Key::Left => self.move_left(),
             Key::Char('j') | Key::Down => self.move_down(),
             Key::Char('k') | Key::Up => self.move_up(),
-            Key::Char('l') | Key::Right => self.move_right(),
+            Key::Char('l') | Key::Right | Key::Char(' ') => self.move_right(),
             Key::Char('0') | Key::Home => self.cursor_col = 0,
             Key::Char('$') | Key::End => self.cursor_col = self.line_len().saturating_sub(1),
             Key::Char('G') => {
@@ -370,7 +370,7 @@ impl Editor {
             Key::Char('h') | Key::Left => self.move_left(),
             Key::Char('j') | Key::Down => self.move_down(),
             Key::Char('k') | Key::Up => self.move_up(),
-            Key::Char('l') | Key::Right => self.move_right(),
+            Key::Char('l') | Key::Right | Key::Char(' ') => self.move_right(),
             Key::Char('G') => {
                 self.cursor_row = self.buffer.line_count().saturating_sub(1);
                 self.clamp_cursor_col();
@@ -430,7 +430,7 @@ impl Editor {
             Key::Char('h') | Key::Left => self.move_left(),
             Key::Char('j') | Key::Down => self.move_down(),
             Key::Char('k') | Key::Up => self.move_up(),
-            Key::Char('l') | Key::Right => self.move_right(),
+            Key::Char('l') | Key::Right | Key::Char(' ') => self.move_right(),
             Key::Char('w') => self.move_word_forward(),
             Key::Char('b') => self.move_word_backward(),
             Key::Char('e') => self.move_word_end(),
@@ -576,7 +576,7 @@ impl Editor {
             Key::Char('h') | Key::Left => self.move_left_n(count.unwrap_or(1)),
             Key::Char('j') | Key::Down => self.move_down_n(count.unwrap_or(1)),
             Key::Char('k') | Key::Up => self.move_up_n(count.unwrap_or(1)),
-            Key::Char('l') | Key::Right => self.move_right_n(count.unwrap_or(1)),
+            Key::Char('l') | Key::Right | Key::Char(' ') => self.move_right_n(count.unwrap_or(1)),
             Key::Char('0') | Key::Home => self.cursor_col = 0,
             Key::Char('$') | Key::End => self.cursor_col = self.line_len().saturating_sub(1),
             Key::Char('G') => {
@@ -600,7 +600,7 @@ impl Editor {
                 self.enter_insert();
             }
             Key::Char('I') => {
-                self.cursor_col = 0;
+                self.cursor_col = self.first_non_blank();
                 self.enter_insert();
             }
             Key::Char('o') => {
@@ -859,7 +859,7 @@ impl Editor {
                 self.move_up_n(count);
                 true
             }
-            Key::Char('l') | Key::Right => {
+            Key::Char('l') | Key::Right | Key::Char(' ') => {
                 self.move_right_n(count);
                 true
             }
@@ -926,17 +926,21 @@ impl Editor {
             Operator::Change => {
                 self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
                 let mut removed = Vec::with_capacity(count);
+                let mut single_cleared = false;
                 for _ in 0..count {
                     if self.buffer.line_count() <= 1 {
-                        removed.push(String::new());
+                        removed.push(self.buffer.line(start_row).to_string());
                         self.buffer.delete_line(start_row);
+                        single_cleared = true;
                         break;
                     }
                     removed.push(self.buffer.line(start_row).to_string());
                     self.buffer.delete_line(start_row);
                 }
                 self.store_register(Register::Linewise(removed));
-                self.buffer.insert_lines(start_row, &[String::new()]);
+                if !single_cleared {
+                    self.buffer.insert_lines(start_row, &[String::new()]);
+                }
                 self.cursor_row = start_row;
                 self.cursor_col = 0;
                 self.mode = Mode::Insert;
@@ -1219,6 +1223,14 @@ impl Editor {
 
     fn line_len(&self) -> usize {
         self.buffer.line(self.cursor_row).chars().count()
+    }
+
+    fn first_non_blank(&self) -> usize {
+        self.buffer
+            .line(self.cursor_row)
+            .chars()
+            .position(|ch| !ch.is_whitespace())
+            .unwrap_or_else(|| self.line_len())
     }
 
     fn insert_char(&mut self, ch: char) {
