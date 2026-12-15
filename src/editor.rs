@@ -1,9 +1,12 @@
+use std::cell::RefCell;
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use crate::buffer::Buffer;
 use crate::history::History;
 use crate::input::{self, Key};
+use crate::plugin::PluginHost;
 use crate::ui;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +63,7 @@ pub struct Editor {
     register: Option<Register>,
     last_search: String,
     visual_anchor: Option<Pos>,
+    pending_plugin_command: Option<String>,
 }
 
 #[derive(Default)]
@@ -87,26 +91,11 @@ impl Editor {
             register: None,
             last_search: String::new(),
             visual_anchor: None,
+            pending_plugin_command: None,
         })
     }
 
-    pub fn run(&mut self) -> io::Result<()> {
-        let mut terminal = ui::init()?;
-        let result = self.event_loop(&mut terminal);
-        ui::restore(&mut terminal)?;
-        result
-    }
-
-    fn event_loop(&mut self, terminal: &mut ui::Terminal) -> io::Result<()> {
-        while !self.should_quit {
-            terminal.draw(self)?;
-            let key = input::read_key()?;
-            self.handle_key(key);
-        }
-        Ok(())
-    }
-
-    fn handle_key(&mut self, key: Key) {
+    pub fn handle_key(&mut self, key: Key) {
         match self.mode {
             Mode::Normal => self.handle_normal(key),
             Mode::Insert => self.handle_insert(key),
@@ -115,6 +104,14 @@ impl Editor {
             Mode::Visual => self.handle_visual(key),
             Mode::VisualLine => self.handle_visual_line(key),
         }
+    }
+
+    pub fn take_plugin_command(&mut self) -> Option<String> {
+        self.pending_plugin_command.take()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.should_quit
     }
 
     fn handle_visual_line(&mut self, key: Key) {
@@ -708,7 +705,7 @@ impl Editor {
         }
     }
 
-    fn execute_command(&mut self, cmd: &str) {
+    pub fn execute_command(&mut self, cmd: &str) {
         match cmd {
             "q" => {
                 if self.buffer.is_dirty() {
@@ -726,7 +723,7 @@ impl Editor {
                 }
             }
             "" => {}
-            other => self.status = format!("not an editor command: {other}"),
+            other => self.pending_plugin_command = Some(other.to_string()),
         }
     }
 
@@ -1037,6 +1034,35 @@ impl Editor {
             Err(e) => self.status = format!("save failed: {e}"),
         }
     }
+}
+
+pub fn run(editor: Rc<RefCell<Editor>>, host: Rc<PluginHost>) -> io::Result<()> {
+    let mut terminal = ui::init()?;
+    let result = event_loop(editor, &mut terminal, host);
+    ui::restore(&mut terminal)?;
+    result
+}
+
+fn event_loop(
+    editor: Rc<RefCell<Editor>>,
+    terminal: &mut ui::Terminal,
+    host: Rc<PluginHost>,
+) -> io::Result<()> {
+    while !editor.borrow().is_done() {
+        terminal.draw(&mut editor.borrow_mut())?;
+        let key = input::read_key()?;
+        let command = {
+            let mut e = editor.borrow_mut();
+            e.handle_key(key);
+            e.take_plugin_command()
+        };
+        if let Some(name) = command {
+            if let Err(e) = host.run_command(&name) {
+                editor.borrow_mut().status = format!("plugin error: {e}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn order(a: Pos, b: Pos) -> (Pos, Pos) {
