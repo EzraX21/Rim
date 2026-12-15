@@ -96,6 +96,7 @@ impl PluginHost {
                     Mode::Visual => "visual",
                     Mode::VisualLine => "visual_line",
                     Mode::VisualBlock => "visual_block",
+                    Mode::Prompt => "prompt",
                 };
                 Ok(mode.to_string())
             })?,

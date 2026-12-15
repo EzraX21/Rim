@@ -141,8 +141,12 @@ impl Terminal {
 
         let cx = editor.cursor_col.saturating_sub(v.left) as u16;
         let cy = editor.cursor_row.saturating_sub(v.top) as u16;
-        let (cx, cy) = if editor.mode == Mode::Command || editor.mode == Mode::Search {
-            let col = 1 + editor.command_line.chars().count();
+        let (cx, cy) = if matches!(editor.mode, Mode::Command | Mode::Search | Mode::Prompt) {
+            let prefix_len = match editor.mode {
+                Mode::Prompt => 10,
+                _ => 1,
+            };
+            let col = prefix_len + editor.command_line.chars().count();
             (col.min(size.0.saturating_sub(1) as usize) as u16, size.1.saturating_sub(1))
         } else {
             (cx, cy)
@@ -153,8 +157,13 @@ impl Terminal {
     }
 
     fn draw_status(&mut self, editor: &Editor, y: u16, width: u16) -> io::Result<()> {
-        if editor.mode == Mode::Command || editor.mode == Mode::Search {
-            let prefix = if editor.mode == Mode::Command { ":" } else { "/" };
+        if matches!(editor.mode, Mode::Command | Mode::Search | Mode::Prompt) {
+            let prefix = match editor.mode {
+                Mode::Command => ":",
+                Mode::Search => "/",
+                Mode::Prompt => "save as: ",
+                _ => unreachable!(),
+            };
             let line = format!("{prefix}{}", editor.command_line);
             queue!(
                 self.out,
@@ -172,7 +181,7 @@ impl Terminal {
             Mode::Visual => "VISUAL",
             Mode::VisualLine => "VISUAL LINE",
             Mode::VisualBlock => "VISUAL BLOCK",
-            Mode::Command | Mode::Search => unreachable!(),
+            Mode::Command | Mode::Search | Mode::Prompt => unreachable!(),
         };
         let name = editor
             .buffer

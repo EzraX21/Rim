@@ -161,6 +161,10 @@ impl Buffer {
         self.dirty = true;
     }
 
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
     pub fn save(&mut self) -> io::Result<()> {
         let Some(path) = self.path.clone() else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no file name"));

@@ -18,6 +18,7 @@ pub enum Mode {
     Visual,
     VisualLine,
     VisualBlock,
+    Prompt,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,11 @@ enum Recorded {
     },
     Insert {
         keys: Vec<Key>,
+    },
+    Action {
+        key: Key,
+        count: usize,
+        arg: Option<char>,
     },
 }
 
@@ -129,6 +135,33 @@ impl Editor {
             Mode::Visual => self.handle_visual(key),
             Mode::VisualLine => self.handle_visual_line(key),
             Mode::VisualBlock => self.handle_visual_block(key),
+            Mode::Prompt => self.handle_prompt(key),
+        }
+    }
+
+    fn handle_prompt(&mut self, key: Key) {
+        match key {
+            Key::Esc => {
+                self.mode = Mode::Normal;
+                self.command_line.clear();
+            }
+            Key::Enter => {
+                let path = self.command_line.trim().to_string();
+                self.command_line.clear();
+                self.mode = Mode::Normal;
+                if !path.is_empty() {
+                    self.buffer.set_path(PathBuf::from(path));
+                    self.save();
+                }
+            }
+            Key::Backspace => {
+                self.command_line.pop();
+                if self.command_line.is_empty() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Key::Char(ch) => self.command_line.push(ch),
+            _ => {}
         }
     }
 
@@ -383,6 +416,11 @@ impl Editor {
         if std::mem::take(&mut self.pending.r) {
             if let Key::Char(ch) = key {
                 self.replace_char(ch, count.unwrap_or(1));
+                self.last_change = Some(Recorded::Action {
+                    key: Key::Char('r'),
+                    count: count.unwrap_or(1),
+                    arg: Some(ch),
+                });
             }
             return;
         }
@@ -458,8 +496,22 @@ impl Editor {
                 self.enter_insert();
             }
             Key::Char('r') => self.pending.r = true,
-            Key::Char('J') => self.join_lines(count.unwrap_or(1)),
-            Key::Char('~') => self.toggle_case(count.unwrap_or(1)),
+            Key::Char('J') => {
+                self.join_lines(count.unwrap_or(1));
+                self.last_change = Some(Recorded::Action {
+                    key: Key::Char('J'),
+                    count: count.unwrap_or(1),
+                    arg: None,
+                });
+            }
+            Key::Char('~') => {
+                self.toggle_case(count.unwrap_or(1));
+                self.last_change = Some(Recorded::Action {
+                    key: Key::Char('~'),
+                    count: count.unwrap_or(1),
+                    arg: None,
+                });
+            }
             Key::Char('v') => {
                 self.mode = Mode::Visual;
                 self.visual_anchor = Some(Pos {
@@ -481,7 +533,14 @@ impl Editor {
                     col: self.cursor_col,
                 });
             }
-            Key::Char('x') | Key::Delete => self.delete_forward_n(count.unwrap_or(1)),
+            Key::Char('x') | Key::Delete => {
+                self.delete_forward_n(count.unwrap_or(1));
+                self.last_change = Some(Recorded::Action {
+                    key: Key::Char('x'),
+                    count: count.unwrap_or(1),
+                    arg: None,
+                });
+            }
             Key::Char('d') => self.begin_operator(Operator::Delete, count),
             Key::Char('y') => self.begin_operator(Operator::Yank, count),
             Key::Char('c') => self.begin_operator(Operator::Change, count),
@@ -1078,6 +1137,17 @@ impl Editor {
                 }
                 self.handle_insert(Key::Esc);
             }
+            Recorded::Action { key, count, arg } => match key {
+                Key::Char('x') => self.delete_forward_n(count),
+                Key::Char('J') => self.join_lines(count),
+                Key::Char('~') => self.toggle_case(count),
+                Key::Char('r') => {
+                    if let Some(ch) = arg {
+                        self.replace_char(ch, count);
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -1343,6 +1413,11 @@ impl Editor {
 
     fn save(&mut self) {
         self.history.seal();
+        if self.buffer.path().is_none() {
+            self.mode = Mode::Prompt;
+            self.command_line.clear();
+            return;
+        }
         match self.buffer.save() {
             Ok(()) => {
                 self.status = "saved".to_string();
