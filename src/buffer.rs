@@ -71,14 +71,12 @@ impl Buffer {
         self.dirty
     }
 
-    pub fn clone_lines(&self) -> Vec<String> {
-        (0..self.line_count()).map(|row| self.line_string(row)).collect()
+    pub fn clone_rope(&self) -> Rope {
+        self.rope.clone()
     }
 
-    pub fn restore(&mut self, lines: Vec<String>, dirty: bool) {
-        let mut text = lines.join("\n");
-        text.push('\n');
-        self.rope = Rope::from_str(&text);
+    pub fn restore_rope(&mut self, rope: Rope, dirty: bool) {
+        self.rope = rope;
         self.dirty = dirty;
     }
 

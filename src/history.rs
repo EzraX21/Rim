@@ -1,7 +1,9 @@
+use ropey::Rope;
+
 use crate::buffer::Buffer;
 
 pub struct Edit {
-    lines: Vec<String>,
+    rope: Rope,
     row: usize,
     col: usize,
     dirty: bool,
@@ -25,7 +27,7 @@ impl History {
     pub fn snapshot(&mut self, buffer: &Buffer, row: usize, col: usize) {
         if self.group.is_none() {
             self.group = Some(Edit {
-                lines: buffer.clone_lines(),
+                rope: buffer.clone_rope(),
                 row,
                 col,
                 dirty: buffer.is_dirty(),
@@ -46,13 +48,13 @@ impl History {
             return false;
         };
         let current = Edit {
-            lines: buffer.clone_lines(),
+            rope: buffer.clone_rope(),
             row: *row,
             col: *col,
             dirty: buffer.is_dirty(),
         };
         self.redo.push(current);
-        buffer.restore(edit.lines, edit.dirty);
+        buffer.restore_rope(edit.rope, edit.dirty);
         *row = edit.row;
         *col = edit.col;
         true
@@ -64,13 +66,13 @@ impl History {
             return false;
         };
         let current = Edit {
-            lines: buffer.clone_lines(),
+            rope: buffer.clone_rope(),
             row: *row,
             col: *col,
             dirty: buffer.is_dirty(),
         };
         self.undo.push(current);
-        buffer.restore(edit.lines, edit.dirty);
+        buffer.restore_rope(edit.rope, edit.dirty);
         *row = edit.row;
         *col = edit.col;
         true
@@ -83,7 +85,7 @@ mod tests {
 
     fn buf() -> Buffer {
         let mut b = Buffer::open(None).unwrap();
-        b.restore(vec!["abc".to_string()], false);
+        b.restore_rope(Rope::from_str("abc\n"), false);
         b
     }
 
