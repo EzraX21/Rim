@@ -43,6 +43,18 @@ enum Register {
     Linewise(Vec<String>),
 }
 
+#[derive(Clone)]
+enum Recorded {
+    OpMotion {
+        op: Operator,
+        key: Key,
+        count: usize,
+    },
+    Insert {
+        keys: Vec<Key>,
+    },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Pos {
     pub row: usize,
@@ -62,6 +74,10 @@ pub struct Editor {
     history: History,
     pending: Pending,
     register: Option<Register>,
+    named_registers: std::collections::HashMap<char, Register>,
+    active_register: Option<char>,
+    last_change: Option<Recorded>,
+    insert_keys: Option<Vec<Key>>,
     last_search: String,
     visual_anchor: Option<Pos>,
     pending_plugin_command: Option<(String, String)>,
@@ -75,6 +91,7 @@ struct Pending {
     op: Option<Operator>,
     op_count: Option<usize>,
     r: bool,
+    reg: bool,
 }
 
 impl Editor {
@@ -92,6 +109,10 @@ impl Editor {
             history: History::new(),
             pending: Pending::default(),
             register: None,
+            named_registers: std::collections::HashMap::new(),
+            active_register: None,
+            last_change: None,
+            insert_keys: None,
             last_search: String::new(),
             visual_anchor: None,
             pending_plugin_command: None,
@@ -176,7 +197,7 @@ impl Editor {
                     let hi = right.min(chars.len());
                     lines.push(chars[lo..hi].iter().collect());
                 }
-                self.register = Some(Register::Linewise(lines));
+                self.store_register(Register::Linewise(lines));
                 self.status = "yanked".to_string();
             }
             Operator::Delete | Operator::Change => {
@@ -191,12 +212,13 @@ impl Editor {
                         self.buffer.delete_char_at(row, lo);
                     }
                 }
-                self.register = Some(Register::Linewise(removed));
+                self.store_register(Register::Linewise(removed));
                 self.cursor_row = top;
                 self.cursor_col = left;
                 self.clamp_cursor_col();
                 if op == Operator::Change {
                     self.mode = Mode::Insert;
+                    self.insert_keys = Some(Vec::new());
                 } else {
                     self.history.seal();
                 }
@@ -365,8 +387,25 @@ impl Editor {
             return;
         }
 
+        if std::mem::take(&mut self.pending.reg) {
+            if let Key::Char(ch) = key {
+                self.active_register = Some(ch);
+            }
+            return;
+        }
+
         if let Some(op) = self.pending.op {
             self.handle_operator_key(op, key, count);
+            return;
+        }
+
+        if key == Key::Char('.') {
+            self.repeat_last_change();
+            return;
+        }
+
+        if key == Key::Char('"') {
+            self.pending.reg = true;
             return;
         }
 
@@ -498,6 +537,7 @@ impl Editor {
         {
             self.clear_pending();
             self.apply_linewise(op, self.cursor_row, effective);
+            self.record_op(op, key, effective);
             return;
         }
 
@@ -528,6 +568,7 @@ impl Editor {
         if linewise_motion {
             let (from, to) = order(start, end);
             self.apply_linewise(op, from.row, to.row - from.row + 1);
+            self.record_op(op, key, effective);
             return;
         }
 
@@ -539,13 +580,31 @@ impl Editor {
                     target.row = start.row;
                     target.col = self.word_end_from(start);
                     end = target;
-                } else if end.row == start.row && end.col > start.col {
-                    end.col -= 1;
+                } else if end.row == start.row {
+                    let line_len = self.buffer.line(start.row).chars().count();
+                    let word_end = self.word_end_from(start);
+                    if word_end + 1 >= line_len {
+                        end = Pos {
+                            row: start.row,
+                            col: line_len.saturating_sub(1),
+                        };
+                    } else if end.col > start.col {
+                        end.col -= 1;
+                    }
                 }
             }
             _ => {}
         }
         self.apply_charwise(op, start, end);
+        if op != Operator::Change {
+            self.record_op(op, key, effective);
+        }
+    }
+
+    fn record_op(&mut self, op: Operator, key: Key, count: usize) {
+        if op != Operator::Yank {
+            self.last_change = Some(Recorded::OpMotion { op, key, count });
+        }
     }
 
     fn word_end_from(&self, start: Pos) -> usize {
@@ -626,7 +685,7 @@ impl Editor {
                     }
                     lines.push(self.buffer.line(row).to_string());
                 }
-                self.register = Some(Register::Linewise(lines));
+                self.store_register(Register::Linewise(lines));
                 self.status = "yanked".to_string();
             }
             Operator::Delete => {
@@ -641,7 +700,7 @@ impl Editor {
                     removed.push(self.buffer.line(start_row).to_string());
                     self.buffer.delete_line(start_row);
                 }
-                self.register = Some(Register::Linewise(removed));
+                self.store_register(Register::Linewise(removed));
                 self.cursor_row = start_row.min(self.buffer.line_count().saturating_sub(1));
                 self.clamp_cursor_col();
                 self.history.seal();
@@ -658,11 +717,12 @@ impl Editor {
                     removed.push(self.buffer.line(start_row).to_string());
                     self.buffer.delete_line(start_row);
                 }
-                self.register = Some(Register::Linewise(removed));
+                self.store_register(Register::Linewise(removed));
                 self.buffer.insert_lines(start_row, &[String::new()]);
                 self.cursor_row = start_row;
                 self.cursor_col = 0;
                 self.mode = Mode::Insert;
+                self.insert_keys = Some(Vec::new());
             }
         }
     }
@@ -676,12 +736,12 @@ impl Editor {
 
         match op {
             Operator::Yank => {
-                self.register = Some(Register::Charwise(text));
+                self.store_register(Register::Charwise(text));
                 self.status = "yanked".to_string();
             }
             Operator::Delete => {
                 self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
-                self.register = Some(Register::Charwise(text));
+                self.store_register(Register::Charwise(text));
                 self.delete_range(from, to);
                 self.cursor_row = from.row;
                 self.cursor_col = from.col;
@@ -690,11 +750,12 @@ impl Editor {
             }
             Operator::Change => {
                 self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
-                self.register = Some(Register::Charwise(text));
+                self.store_register(Register::Charwise(text));
                 self.delete_range(from, to);
                 self.cursor_row = from.row;
                 self.cursor_col = from.col;
                 self.mode = Mode::Insert;
+                self.insert_keys = Some(Vec::new());
             }
         }
     }
@@ -748,12 +809,21 @@ impl Editor {
     }
 
     fn handle_insert(&mut self, key: Key) {
-        match key {
-            Key::Esc => {
-                self.history.seal();
-                self.mode = Mode::Normal;
-                self.clamp_cursor_col();
+        if key == Key::Esc {
+            self.history.seal();
+            self.mode = Mode::Normal;
+            self.clamp_cursor_col();
+            if let Some(keys) = self.insert_keys.take() {
+                if !keys.is_empty() {
+                    self.last_change = Some(Recorded::Insert { keys });
+                }
             }
+            return;
+        }
+        if let Some(keys) = self.insert_keys.as_mut() {
+            keys.push(key);
+        }
+        match key {
             Key::Ctrl('s') => self.save(),
             Key::Ctrl('q') => self.should_quit = true,
             Key::Ctrl('u') => self.undo(),
@@ -873,6 +943,7 @@ impl Editor {
     fn enter_insert(&mut self) {
         self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
         self.mode = Mode::Insert;
+        self.insert_keys = Some(Vec::new());
     }
 
     fn line_len(&self) -> usize {
@@ -971,8 +1042,47 @@ impl Editor {
         self.history.seal();
     }
 
+    fn store_register(&mut self, reg: Register) {
+        if let Some(name) = self.active_register.take() {
+            if name == '"' {
+                self.register = Some(reg);
+            } else {
+                self.named_registers.insert(name, reg);
+            }
+        } else {
+            self.register = Some(reg);
+        }
+    }
+
+    fn read_register(&mut self) -> Option<Register> {
+        match self.active_register.take() {
+            Some('"') | None => self.register.clone(),
+            Some(name) => self.named_registers.get(&name).cloned(),
+        }
+    }
+
+    fn repeat_last_change(&mut self) {
+        let Some(recorded) = self.last_change.clone() else {
+            self.status = "no previous change".to_string();
+            return;
+        };
+        match recorded {
+            Recorded::OpMotion { op, key, count } => {
+                self.handle_operator_key(op, key, Some(count));
+            }
+            Recorded::Insert { keys } => {
+                self.mode = Mode::Insert;
+                self.insert_keys = Some(keys.clone());
+                for k in keys {
+                    self.handle_insert(k);
+                }
+                self.handle_insert(Key::Esc);
+            }
+        }
+    }
+
     fn put(&mut self, count: usize, after: bool) {
-        let Some(reg) = self.register.clone() else {
+        let Some(reg) = self.read_register() else {
             self.status = "nothing in register".to_string();
             return;
         };
