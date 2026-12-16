@@ -13,7 +13,7 @@ import termios
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BINARY = os.path.join(ROOT, "target", "release", "vim-rust")
+BINARY = os.path.join(ROOT, "target", "release", "rim")
 NVIM = shutil.which("nvim")
 
 NAMED = {
@@ -312,7 +312,7 @@ def main():
         if not ok:
             print(f"  keys:     {keys}")
             print(f"  nvim:     {expected}")
-            print(f"  vim-rust: {actual}")
+            print(f"  rim:      {actual}")
             failures.append(name)
     if failures:
         print(f"\n{len(failures)} failed: {', '.join(failures)}")

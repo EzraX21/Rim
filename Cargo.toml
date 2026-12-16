@@ -1,7 +1,8 @@
 [package]
-name = "vim-rust"
+name = "rim"
 version = "0.1.0"
 edition = "2024"
+description = "A Vim-compatible modal text editor written in Rust"
 
 [dependencies]
 crossterm = "0.29"

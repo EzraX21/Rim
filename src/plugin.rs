@@ -279,5 +279,5 @@ pub fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("vim-rust").join("plugins"))
+    Some(base.join("rim").join("plugins"))
 }
