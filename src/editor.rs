@@ -26,14 +26,20 @@ enum Operator {
     Delete,
     Yank,
     Change,
+    ToggleCase,
+    Upper,
+    Lower,
 }
 
 impl Operator {
-    fn key(self) -> char {
+    fn repeat_key(self) -> char {
         match self {
             Operator::Delete => 'd',
             Operator::Yank => 'y',
             Operator::Change => 'c',
+            Operator::ToggleCase => '~',
+            Operator::Upper => 'U',
+            Operator::Lower => 'u',
         }
     }
 }
@@ -444,6 +450,21 @@ impl Editor {
                     self.history.seal();
                 }
             }
+            Operator::ToggleCase | Operator::Upper | Operator::Lower => {
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                for row in top..=bottom {
+                    let len = self.line_len_at(row);
+                    let lo = left.min(len);
+                    let hi = right.min(len);
+                    if hi > lo {
+                        self.case_change_range(op, Pos { row, col: lo }, Pos { row, col: hi - 1 });
+                    }
+                }
+                self.cursor_row = top;
+                self.cursor_col = left;
+                self.clamp_cursor_col();
+                self.history.seal();
+            }
         }
     }
 
@@ -636,6 +657,24 @@ impl Editor {
         let count = self.pending.count.take();
         let pending_g = std::mem::take(&mut self.pending.g);
 
+        if pending_g {
+            match key {
+                Key::Char('~') => {
+                    self.begin_operator(Operator::ToggleCase, count);
+                    return;
+                }
+                Key::Char('u') => {
+                    self.begin_operator(Operator::Lower, count);
+                    return;
+                }
+                Key::Char('U') => {
+                    self.begin_operator(Operator::Upper, count);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if std::mem::take(&mut self.pending.r) {
             let r_count = self.pending.r_count.take();
             if let Key::Char(ch) = key {
@@ -729,7 +768,10 @@ impl Editor {
                 self.cursor_row = 0;
                 self.cursor_col = 0;
             }
-            Key::Char('g') => self.pending.g = true,
+            Key::Char('g') => {
+                self.pending.g = true;
+                self.pending.count = count;
+            }
             Key::Char('i') => {
                 self.insert_entry = Some(Key::Char('i'));
                 self.insert_repeat = count.unwrap_or(1);
@@ -930,7 +972,7 @@ impl Editor {
         }
 
         if let Key::Char(ch) = key
-            && ch == op.key()
+            && ch == op.repeat_key()
         {
             self.clear_pending();
             self.apply_linewise(op, self.cursor_row, effective);
@@ -1030,6 +1072,14 @@ impl Editor {
                     }
                     Operator::Change => {
                         self.pending_change_find = Some((req.kind, target, req.count));
+                    }
+                    Operator::ToggleCase | Operator::Upper | Operator::Lower => {
+                        self.last_change = Some(Recorded::OpFind {
+                            op,
+                            kind: req.kind,
+                            target,
+                            count: req.count,
+                        });
                     }
                     Operator::Yank => {}
                 }
@@ -1186,7 +1236,7 @@ impl Editor {
         match op {
             Operator::Yank => {}
             Operator::Change => self.pending_change_key = Some((key, count)),
-            Operator::Delete => {
+            Operator::Delete | Operator::ToggleCase | Operator::Upper | Operator::Lower => {
                 self.last_change = Some(Recorded::OpMotion { op, key, count });
             }
         }
@@ -1208,7 +1258,7 @@ impl Editor {
 
     fn record_text_obj(&mut self, req: TextObjReq, obj: char) {
         match req.op {
-            Operator::Delete => {
+            Operator::Delete | Operator::ToggleCase | Operator::Upper | Operator::Lower => {
                 self.last_change = Some(Recorded::TextObj {
                     op: req.op,
                     obj,
@@ -1698,6 +1748,21 @@ impl Editor {
     }
 
     fn apply_linewise(&mut self, op: Operator, start_row: usize, count: usize) {
+        if matches!(op, Operator::ToggleCase | Operator::Upper | Operator::Lower) {
+            self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+            let last = (start_row + count).min(self.buffer.line_count());
+            let mut row = start_row;
+            while row < last {
+                let len = self.line_len_at(row);
+                if len > 0 {
+                    self.case_change_range(op, Pos { row, col: 0 }, Pos { row, col: len - 1 });
+                }
+                row += 1;
+            }
+            self.cursor_row = start_row.min(self.buffer.line_count().saturating_sub(1));
+            self.history.seal();
+            return;
+        }
         match op {
             Operator::Yank => {
                 let mut lines = Vec::with_capacity(count);
@@ -1751,10 +1816,21 @@ impl Editor {
                 self.mode = Mode::Insert;
                 self.insert_keys = Some(Vec::new());
             }
+            Operator::ToggleCase | Operator::Upper | Operator::Lower => {}
         }
     }
 
     fn apply_charwise(&mut self, op: Operator, start: Pos, end: Pos) {
+        if matches!(op, Operator::ToggleCase | Operator::Upper | Operator::Lower) {
+            let (from, to) = order(start, end);
+            self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+            self.case_change_range(op, from, to);
+            self.cursor_row = from.row;
+            self.cursor_col = from.col;
+            self.clamp_cursor_col();
+            self.history.seal();
+            return;
+        }
         let (from, to) = order(start, end);
         let text = self.range_text(from, to);
         if text.is_empty() {
@@ -1784,6 +1860,7 @@ impl Editor {
                 self.mode = Mode::Insert;
                 self.insert_keys = Some(Vec::new());
             }
+            Operator::ToggleCase | Operator::Upper | Operator::Lower => {}
         }
     }
 
@@ -2167,6 +2244,39 @@ impl Editor {
             joined -= 1;
         }
         self.history.seal();
+    }
+
+    fn case_change_range(&mut self, op: Operator, from: Pos, to: Pos) {
+        let mut row = from.row;
+        while row <= to.row && row < self.buffer.line_count() {
+            let chars: Vec<char> = self.buffer.line(row).chars().collect();
+            let start_col = if row == from.row { from.col.min(chars.len()) } else { 0 };
+            let end_col = if row == to.row { (to.col + 1).min(chars.len()) } else { chars.len() };
+            let mut new_text = String::new();
+            let mut consumed = 0;
+            for idx in start_col..end_col {
+                let ch = chars[idx];
+                let converted: String = match op {
+                    Operator::ToggleCase => {
+                        if ch.is_uppercase() {
+                            ch.to_lowercase().collect()
+                        } else {
+                            ch.to_uppercase().collect()
+                        }
+                    }
+                    Operator::Upper => ch.to_uppercase().collect(),
+                    Operator::Lower => ch.to_lowercase().collect(),
+                    _ => ch.to_string(),
+                };
+                new_text.push_str(&converted);
+                consumed += 1;
+            }
+            if consumed > 0 {
+                let _ = consumed;
+                self.buffer.set_line_range(row, start_col, end_col, &new_text);
+            }
+            row += 1;
+        }
     }
 
     fn toggle_case(&mut self, count: usize) {

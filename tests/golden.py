@@ -161,6 +161,21 @@ CASES = [
     ("visual_text_obj_word", ["foo bar baz"], "wviwd"),
     ("visual_text_obj_around_word", ["foo bar baz"], "wvawd"),
     ("visual_text_obj_paren", ["f(a, b) x"], "favi(d"),
+    ("case_toggle_word", ["Hello World"], "g~w"),
+    ("case_upper_word", ["hello world"], "gUw"),
+    ("case_lower_word", ["HELLO WORLD"], "guw"),
+    ("case_toggle_line", ["Hello World"], "g~~"),
+    ("case_upper_line", ["hello world"], "gUU"),
+    ("case_lower_line", ["HELLO WORLD"], "guu"),
+    ("case_upper_count_lines", ["abc", "def", "ghi"], "3gUU"),
+    ("case_upper_count_word", ["a b c d"], "gU2w"),
+    ("case_toggle_inner_word", ["Hello World"], "g~iw"),
+    ("case_upper_big_word", ["foo.bar baz"], "gUiW"),
+    ("case_upper_to_eol", ["hello"], "gU$"),
+    ("case_toggle_count_lines", ["abc", "def"], "3g~~"),
+    ("case_upper_j_motion", ["hello", "world"], "gUj"),
+    ("case_dot_repeat", ["ab cd ef"], "gUww."),
+    ("gg_motion", ["one", "two", "three"], "Ggg"),
 ]
 
 

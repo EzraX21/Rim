@@ -179,6 +179,21 @@ impl Buffer {
         self.dirty = true;
     }
 
+    pub fn set_line_range(&mut self, row: usize, col_start: usize, col_end: usize, text: &str) {
+        let Some((start, end)) = line_bounds(&self.rope, row) else {
+            return;
+        };
+        let len = end - start;
+        let lo = start + col_start.min(len);
+        let hi = start + col_end.min(len).max(col_start.min(len));
+        if lo > hi {
+            return;
+        }
+        self.rope.remove(lo..hi);
+        self.rope.insert(lo, text);
+        self.dirty = true;
+    }
+
     pub fn append_line(&mut self, text: String) {
         if self.rope.len_chars() > 0 && self.rope.char(self.rope.len_chars() - 1) != '\n' {
             self.rope.insert_char(self.rope.len_chars(), '\n');
