@@ -74,6 +74,18 @@ enum Recorded {
         count: usize,
         keys: Vec<Key>,
     },
+    TextObj {
+        op: Operator,
+        obj: char,
+        around: bool,
+        count: usize,
+    },
+    ChangeTextObj {
+        obj: char,
+        around: bool,
+        count: usize,
+        keys: Vec<Key>,
+    },
     Action {
         key: Key,
         count: usize,
@@ -114,6 +126,7 @@ pub struct Editor {
     insert_entry: Option<Key>,
     pending_change_key: Option<(Key, usize)>,
     pending_change_find: Option<(char, char, usize)>,
+    pending_text_obj: Option<(char, bool, usize)>,
     block_insert_rows: Option<(usize, usize, usize)>,
     last_search: String,
     search_backwards: bool,
@@ -130,6 +143,16 @@ pub struct Editor {
     insert_repeat: usize,
     find_req: Option<FindReq>,
     last_find: Option<(char, char)>,
+    text_obj_req: Option<TextObjReq>,
+    visual_text_obj_req: Option<(bool, usize, usize)>,
+}
+
+struct TextObjReq {
+    op: Operator,
+    count: usize,
+    around: bool,
+    start_row: usize,
+    start_col: usize,
 }
 
 #[derive(Default)]
@@ -169,6 +192,7 @@ impl Editor {
             insert_entry: None,
             pending_change_key: None,
             pending_change_find: None,
+            pending_text_obj: None,
             block_insert_rows: None,
             last_search: String::new(),
             search_backwards: false,
@@ -185,6 +209,8 @@ impl Editor {
             insert_repeat: 1,
             find_req: None,
             last_find: None,
+            text_obj_req: None,
+            visual_text_obj_req: None,
         })
     }
 
@@ -208,6 +234,31 @@ impl Editor {
             if let Some(req) = self.find_req.take() {
                 if let Key::Char(target) = key {
                     self.execute_find(req, target);
+                }
+            }
+            if self.mode != before {
+                self.queue_event_with("mode_change", mode_name(self.mode));
+            }
+            return;
+        }
+        if self.text_obj_req.is_some() {
+            if let Some(req) = self.text_obj_req.take() {
+                if let Key::Char(obj) = key {
+                    self.execute_text_obj(req, obj);
+                }
+            }
+            if self.mode != before {
+                self.queue_event_with("mode_change", mode_name(self.mode));
+            }
+            return;
+        }
+        if let Some((around, srow, scol)) = self.visual_text_obj_req.take() {
+            if let Key::Char(obj) = key {
+                if let Some((lo, hi, _)) = self.text_obj_range(Pos { row: srow, col: scol }, obj, around, 1) {
+                    self.visual_anchor = Some(lo);
+                    self.cursor_row = hi.row;
+                    self.cursor_col = hi.col;
+                    self.mode = Mode::Visual;
                 }
             }
             if self.mode != before {
@@ -514,6 +565,10 @@ impl Editor {
             Key::Char('d') | Key::Char('x') => self.visual_operator(Operator::Delete),
             Key::Char('y') => self.visual_operator(Operator::Yank),
             Key::Char('c') => self.visual_operator(Operator::Change),
+            Key::Char('i') | Key::Char('a') => {
+                let around = key == Key::Char('a');
+                self.visual_text_obj_req = Some((around, self.cursor_row, self.cursor_col));
+            }
             Key::Char('o') => {
                 if let Some(anchor) = self.visual_anchor {
                     self.visual_anchor = Some(Pos {
@@ -913,6 +968,18 @@ impl Editor {
             return;
         }
 
+        if matches!(key, Key::Char('i') | Key::Char('a')) {
+            let around = key == Key::Char('a');
+            self.text_obj_req = Some(TextObjReq {
+                op,
+                count: effective,
+                around,
+                start_row: start.row,
+                start_col: start.col,
+            });
+            return;
+        }
+
         if matches!(key, Key::Char('f') | Key::Char('F') | Key::Char('t') | Key::Char('T')) {
             let Key::Char(kind) = key else { unreachable!() };
             self.clear_pending();
@@ -1123,6 +1190,274 @@ impl Editor {
                 self.last_change = Some(Recorded::OpMotion { op, key, count });
             }
         }
+    }
+
+    fn execute_text_obj(&mut self, req: TextObjReq, obj: char) {
+        let cur = Pos { row: req.start_row, col: req.start_col };
+        let Some((lo, hi, linewise)) = self.text_obj_range(cur, obj, req.around, req.count) else {
+            return;
+        };
+        if linewise {
+            self.apply_linewise(req.op, lo.row, hi.row - lo.row + 1);
+            self.record_text_obj(req, obj);
+            return;
+        }
+        self.apply_charwise(req.op, lo, hi);
+        self.record_text_obj(req, obj);
+    }
+
+    fn record_text_obj(&mut self, req: TextObjReq, obj: char) {
+        match req.op {
+            Operator::Delete => {
+                self.last_change = Some(Recorded::TextObj {
+                    op: req.op,
+                    obj,
+                    around: req.around,
+                    count: req.count,
+                });
+            }
+            Operator::Change => {
+                self.pending_text_obj = Some((obj, req.around, req.count));
+            }
+            Operator::Yank => {}
+        }
+    }
+
+    fn text_obj_range(
+        &self,
+        cur: Pos,
+        obj: char,
+        around: bool,
+        count: usize,
+    ) -> Option<(Pos, Pos, bool)> {
+        match obj {
+            'w' => self.word_text_obj(cur, around, false),
+            'W' => self.word_text_obj(cur, around, true),
+            '"' => self.quote_text_obj(cur, '"', around),
+            '\'' => self.quote_text_obj(cur, '\'', around),
+            '`' => self.quote_text_obj(cur, '`', around),
+            '(' | ')' | 'b' => self.bracket_text_obj(cur, '(', ')', around),
+            '[' | ']' => self.bracket_text_obj(cur, '[', ']', around),
+            '{' | '}' | 'B' => self.bracket_text_obj(cur, '{', '}', around),
+            '<' | '>' => self.bracket_text_obj(cur, '<', '>', around),
+            'p' => self.paragraph_text_obj(cur, around, count),
+            _ => None,
+        }
+    }
+
+    fn word_text_obj(&self, cur: Pos, around: bool, big: bool) -> Option<(Pos, Pos, bool)> {
+        let line: Vec<char> = self.buffer.line(cur.row).chars().collect();
+        if line.is_empty() {
+            return None;
+        }
+        let class = |ch: char| -> u8 {
+            if ch.is_whitespace() {
+                0
+            } else if big || !(ch.is_alphanumeric() || ch == '_') {
+                1
+            } else {
+                2
+            }
+        };
+        let col = cur.col.min(line.len() - 1);
+        let mut start = col;
+        let mut end = col;
+        if class(line[col]) == 0 {
+            while start > 0 && class(line[start]) == 0 && start > 0 {
+                start -= 1;
+            }
+            if class(line[start]) == 0 {
+                return None;
+            }
+            while end + 1 < line.len() && class(line[end + 1]) == 0 {
+                end += 1;
+            }
+            if around {
+                while end + 1 < line.len() && class(line[end + 1]) == 0 {
+                    end += 1;
+                }
+                return Some((Pos { row: cur.row, col: start }, Pos { row: cur.row, col: end }, false));
+            }
+            return Some((Pos { row: cur.row, col: start }, Pos { row: cur.row, col: end }, false));
+        }
+        let target = class(line[col]);
+        while start > 0 && class(line[start - 1]) == target {
+            start -= 1;
+        }
+        while end + 1 < line.len() && class(line[end + 1]) == target {
+            end += 1;
+        }
+        if around {
+            let mut tail = end;
+            while tail + 1 < line.len() && class(line[tail + 1]) == 0 {
+                tail += 1;
+            }
+            if tail != end {
+                end = tail;
+            } else {
+                while start > 0 && class(line[start - 1]) == 0 {
+                    start -= 1;
+                }
+            }
+        }
+        Some((Pos { row: cur.row, col: start }, Pos { row: cur.row, col: end }, false))
+    }
+
+    fn quote_text_obj(&self, cur: Pos, quote: char, around: bool) -> Option<(Pos, Pos, bool)> {
+        let line: Vec<char> = self.buffer.line(cur.row).chars().collect();
+        let positions: Vec<usize> = line
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c == quote)
+            .map(|(i, _)| i)
+            .collect();
+        if positions.is_empty() {
+            return None;
+        }
+        let open = positions.iter().rev().copied().find(|&p| p <= cur.col);
+        let close = positions.iter().copied().find(|&p| p >= cur.col);
+        let (open, close, needs_newline) = match (open, close) {
+            (Some(o), Some(c)) if o == c => {
+                let next = positions.iter().copied().find(|&p| p > c)?;
+                (c, next, !around)
+            }
+            (Some(o), Some(c)) if o < c => (o, c, false),
+            (_, Some(c)) => {
+                let o = c;
+                let nx = positions.iter().copied().find(|&p| p > o)?;
+                (o, nx, !around)
+            }
+            (Some(o), None) => {
+                let prev = positions.iter().rev().copied().find(|&p| p < o)?;
+                (prev, o, !around)
+            }
+            _ => return None,
+        };
+        let _ = needs_newline;
+        if around {
+            let mut e = close;
+            while e + 1 < line.len() && line[e + 1].is_whitespace() {
+                e += 1;
+            }
+            let mut s = open;
+            if e == close {
+                while s > 0 && line[s - 1].is_whitespace() {
+                    s -= 1;
+                }
+            }
+            return Some((Pos { row: cur.row, col: s }, Pos { row: cur.row, col: e }, false));
+        }
+        let (lo, hi) = (open + 1, close.saturating_sub(1));
+        if hi < lo {
+            return Some((Pos { row: cur.row, col: open }, Pos { row: cur.row, col: open }, false));
+        }
+        Some((Pos { row: cur.row, col: lo }, Pos { row: cur.row, col: hi }, false))
+    }
+
+    fn bracket_text_obj(
+        &self,
+        cur: Pos,
+        open: char,
+        close: char,
+        around: bool,
+    ) -> Option<(Pos, Pos, bool)> {
+        let mut stack: Vec<Pos> = Vec::new();
+        let mut best: Option<(Pos, Pos)> = None;
+        for row in 0..self.buffer.line_count() {
+            let chars: Vec<char> = self.buffer.line(row).chars().collect();
+            for (i, &ch) in chars.iter().enumerate() {
+                let pos = Pos { row, col: i };
+                if ch == open {
+                    stack.push(pos);
+                } else if ch == close
+                    && let Some(o) = stack.pop()
+                {
+                    if o <= cur && cur <= pos {
+                        let better = match best {
+                            None => true,
+                            Some((bo, _)) => o >= bo,
+                        };
+                        if better {
+                            best = Some((o, pos));
+                        }
+                    }
+                }
+            }
+        }
+        let (o, c) = best?;
+        if around {
+            Some((o, c, false))
+        } else if c > o {
+            let lo = match self.inc_cross(o) {
+                Some(p) => p,
+                None => return None,
+            };
+            let hi = match self.dec_cross(c) {
+                Some(p) => p,
+                None => return None,
+            };
+            if hi < lo {
+                return Some((lo, lo, false));
+            }
+            Some((lo, hi, false))
+        } else {
+            None
+        }
+    }
+
+    fn inc_cross(&self, pos: Pos) -> Option<Pos> {
+        if pos.col + 1 < self.line_len_at(pos.row) {
+            Some(Pos { row: pos.row, col: pos.col + 1 })
+        } else if pos.row + 1 < self.buffer.line_count() {
+            Some(Pos { row: pos.row + 1, col: 0 })
+        } else {
+            None
+        }
+    }
+
+    fn dec_cross(&self, pos: Pos) -> Option<Pos> {
+        if pos.col > 0 {
+            Some(Pos { row: pos.row, col: pos.col - 1 })
+        } else if pos.row > 0 {
+            Some(Pos { row: pos.row - 1, col: self.line_len_at(pos.row - 1).saturating_sub(1) })
+        } else {
+            None
+        }
+    }
+
+    fn paragraph_text_obj(&self, cur: Pos, around: bool, count: usize) -> Option<(Pos, Pos, bool)> {
+        let is_blank = |row: usize| self.line_len_at(row) == 0;
+        if is_blank(cur.row) && !around {
+            return None;
+        }
+        let mut start = cur.row;
+        while start > 0 && !is_blank(start - 1) && !is_blank(start) {
+            start -= 1;
+        }
+        let mut end = cur.row;
+        while end + 1 < self.buffer.line_count() && !is_blank(end + 1) && !is_blank(end) {
+            end += 1;
+        }
+        for _ in 1..count {
+            if end + 1 < self.buffer.line_count() {
+                let mut n = end + 1;
+                while n < self.buffer.line_count() && is_blank(n) {
+                    n += 1;
+                }
+                while n < self.buffer.line_count() && !is_blank(n) {
+                    end = n;
+                    n += 1;
+                }
+            }
+        }
+        if around {
+            let mut e = end;
+            while e + 1 < self.buffer.line_count() && is_blank(e + 1) {
+                e += 1;
+            }
+            end = e;
+        }
+        Some((Pos { row: start, col: 0 }, Pos { row: end, col: 0 }, true))
     }
 
     fn operator_motion(
@@ -1545,6 +1880,8 @@ impl Editor {
                 if !keys.is_empty() {
                     self.last_change = if let Some((kind, target, count)) = self.pending_change_find.take() {
                         Some(Recorded::ChangeFind { kind, target, count, keys })
+                    } else if let Some((obj, around, count)) = self.pending_text_obj.take() {
+                        Some(Recorded::ChangeTextObj { obj, around, count, keys })
                     } else if let Some((key, count)) = self.pending_change_key.take() {
                         Some(Recorded::Change { key, count, keys })
                     } else {
@@ -1558,6 +1895,7 @@ impl Editor {
             }
             self.pending_change_key = None;
             self.pending_change_find = None;
+            self.pending_text_obj = None;
             return;
         }
         if let Some(keys) = self.insert_keys.as_mut() {
@@ -1944,6 +2282,30 @@ impl Editor {
                     FindReq { kind, count, op: Some(Operator::Change), start },
                     target,
                 );
+                for k in keys {
+                    self.handle_insert(k);
+                }
+                self.handle_insert(Key::Esc);
+            }
+            Recorded::TextObj { op, obj, around, count } => {
+                let req = TextObjReq {
+                    op,
+                    count,
+                    around,
+                    start_row: self.cursor_row,
+                    start_col: self.cursor_col,
+                };
+                self.execute_text_obj(req, obj);
+            }
+            Recorded::ChangeTextObj { obj, around, count, keys } => {
+                let req = TextObjReq {
+                    op: Operator::Change,
+                    count,
+                    around,
+                    start_row: self.cursor_row,
+                    start_col: self.cursor_col,
+                };
+                self.execute_text_obj(req, obj);
                 for k in keys {
                     self.handle_insert(k);
                 }
