@@ -120,6 +120,22 @@ CASES = [
     ("gg_and_G", ["one", "two", "three"], "Gxggx"),
     ("dollar_visual", ["abcdef"], "v$y$p"),
     ("0_and_dollar", ["  abc  "], "$x0x"),
+    ("find_char", ["abcabc"], "fo"),
+    ("find_char_count", ["abcabc"], "2fb"),
+    ("find_till", ["abc,def"], "t,"),
+    ("find_till_dot", ["abc,def"], "dt,"),
+    ("find_dot", ["abc,def"], "df,"),
+    ("delete_find_back", ["abcabc"], "$dFa"),
+    ("delete_till_back", ["abcabc"], "$dTa"),
+    ("delete_find_count", ["a.b.c.d"], "d2f."),
+    ("change_till", ["abc,def"], "ct,X<Esc>"),
+    ("change_find_back", ["abcabc"], "$cFaX<Esc>"),
+    ("find_no_match", ["abc"], "dfz"),
+    ("find_semicolon", ["abcabc"], "fa;"),
+    ("find_comma", ["abcabc"], "$Fa,"),
+    ("delete_till_count", ["a,b,c,d"], "d2t,"),
+    ("dot_repeat_delfind", ["a,b,c"], "df,."),
+    ("dot_repeat_deltill", ["abXcdXef"], "dtX."),
 ]
 
 

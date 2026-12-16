@@ -62,11 +62,30 @@ enum Recorded {
         count: usize,
         keys: Vec<Key>,
     },
+    OpFind {
+        op: Operator,
+        kind: char,
+        target: char,
+        count: usize,
+    },
+    ChangeFind {
+        kind: char,
+        target: char,
+        count: usize,
+        keys: Vec<Key>,
+    },
     Action {
         key: Key,
         count: usize,
         arg: Option<char>,
     },
+}
+
+struct FindReq {
+    kind: char,
+    count: usize,
+    op: Option<Operator>,
+    start: Pos,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,6 +113,7 @@ pub struct Editor {
     insert_keys: Option<Vec<Key>>,
     insert_entry: Option<Key>,
     pending_change_key: Option<(Key, usize)>,
+    pending_change_find: Option<(char, char, usize)>,
     block_insert_rows: Option<(usize, usize, usize)>,
     last_search: String,
     search_backwards: bool,
@@ -108,6 +128,8 @@ pub struct Editor {
     last_macro: Option<char>,
     replaying: bool,
     insert_repeat: usize,
+    find_req: Option<FindReq>,
+    last_find: Option<(char, char)>,
 }
 
 #[derive(Default)]
@@ -146,6 +168,7 @@ impl Editor {
             insert_keys: None,
             insert_entry: None,
             pending_change_key: None,
+            pending_change_find: None,
             block_insert_rows: None,
             last_search: String::new(),
             search_backwards: false,
@@ -160,6 +183,8 @@ impl Editor {
             last_macro: None,
             replaying: false,
             insert_repeat: 1,
+            find_req: None,
+            last_find: None,
         })
     }
 
@@ -178,6 +203,17 @@ impl Editor {
             && self.pending.op.is_none();
         if self.recording.is_some() && !self.replaying && !stop_key {
             self.macro_buffer.push(key);
+        }
+        if self.find_req.is_some() {
+            if let Some(req) = self.find_req.take() {
+                if let Key::Char(target) = key {
+                    self.execute_find(req, target);
+                }
+            }
+            if self.mode != before {
+                self.queue_event_with("mode_change", mode_name(self.mode));
+            }
+            return;
         }
         match self.mode {
             Mode::Normal => self.handle_normal(key),
@@ -455,6 +491,16 @@ impl Editor {
             Key::Char('w') => self.move_word_forward(),
             Key::Char('b') => self.move_word_backward(),
             Key::Char('e') => self.move_word_end(),
+            Key::Char('f') | Key::Char('F') | Key::Char('t') | Key::Char('T') => {
+                if let Key::Char(kind) = key {
+                    self.find_req = Some(FindReq {
+                        kind,
+                        count: 1,
+                        op: None,
+                        start: Pos { row: self.cursor_row, col: self.cursor_col },
+                    });
+                }
+            }
             Key::Char('0') | Key::Home => self.cursor_col = 0,
             Key::Char('$') | Key::End => self.cursor_col = self.line_len().saturating_sub(1),
             Key::Char('G') => {
@@ -675,6 +721,18 @@ impl Editor {
                 self.pending.r = true;
                 self.pending.r_count = count;
             }
+            Key::Char('f') | Key::Char('F') | Key::Char('t') | Key::Char('T') => {
+                if let Key::Char(kind) = key {
+                    self.find_req = Some(FindReq {
+                        kind,
+                        count: count.unwrap_or(1),
+                        op: None,
+                        start: Pos { row: self.cursor_row, col: self.cursor_col },
+                    });
+                }
+            }
+            Key::Char(';') => self.repeat_find(false, count.unwrap_or(1)),
+            Key::Char(',') => self.repeat_find(true, count.unwrap_or(1)),
             Key::Char('J') => {
                 self.join_lines(count.unwrap_or(1));
                 self.last_change = Some(Recorded::Action {
@@ -855,10 +913,154 @@ impl Editor {
             return;
         }
 
+        if matches!(key, Key::Char('f') | Key::Char('F') | Key::Char('t') | Key::Char('T')) {
+            let Key::Char(kind) = key else { unreachable!() };
+            self.clear_pending();
+            self.find_req = Some(FindReq {
+                kind,
+                count: effective,
+                op: Some(op),
+                start,
+            });
+            return;
+        }
+
         let Some((end, inclusive)) = self.operator_motion(key, effective, start, op) else {
             return;
         };
         self.apply_operator_range(op, key, effective, start, end, inclusive);
+    }
+
+    fn execute_find(&mut self, req: FindReq, target: char) {
+        self.last_find = Some((req.kind, target));
+        let forward = matches!(req.kind, 'f' | 't');
+        let Some(landed) = self.find_target(req.start, req.kind, target, req.count) else {
+            if req.op.is_none() {
+                self.status = format!("pattern not found: {target}");
+            }
+            return;
+        };
+        match req.op {
+            None => {
+                self.cursor_row = landed.row;
+                self.cursor_col = landed.col;
+            }
+            Some(op) => {
+                let (end, inclusive) = if forward {
+                    (landed, true)
+                } else {
+                    (landed, false)
+                };
+                self.apply_operator_range(op, Key::Char(req.kind), req.count, req.start, end, inclusive);
+                match op {
+                    Operator::Delete => {
+                        self.last_change = Some(Recorded::OpFind {
+                            op,
+                            kind: req.kind,
+                            target,
+                            count: req.count,
+                        });
+                    }
+                    Operator::Change => {
+                        self.pending_change_find = Some((req.kind, target, req.count));
+                    }
+                    Operator::Yank => {}
+                }
+            }
+        }
+    }
+
+    fn repeat_find(&mut self, reverse: bool, count: usize) {
+        let Some((kind, target)) = self.last_find else {
+            self.status = "no previous search".to_string();
+            return;
+        };
+        let flipped = match (kind, reverse) {
+            ('f', false) | ('F', true) => 'f',
+            ('f', true) | ('F', false) => 'F',
+            ('t', false) | ('T', true) => 't',
+            ('t', true) | ('T', false) => 'T',
+            _ => kind,
+        };
+        let start = Pos { row: self.cursor_row, col: self.cursor_col };
+        if let Some(landed) = self.find_target(start, flipped, target, count) {
+            self.cursor_row = landed.row;
+            self.cursor_col = landed.col;
+        } else {
+            self.status = format!("pattern not found: {target}");
+        }
+    }
+
+    fn find_target(&self, start: Pos, kind: char, target: char, count: usize) -> Option<Pos> {
+        let line: Vec<char> = self.buffer.line(start.row).chars().collect();
+        let len = line.len();
+        match kind {
+            'f' => {
+                let mut col = start.col;
+                for _ in 0..count {
+                    let mut found = None;
+                    let mut c = col + 1;
+                    while c < len {
+                        if line[c] == target {
+                            found = Some(c);
+                            break;
+                        }
+                        c += 1;
+                    }
+                    col = found?;
+                }
+                Some(Pos { row: start.row, col })
+            }
+            't' => {
+                let mut col = start.col;
+                for _ in 0..count {
+                    let mut found = None;
+                    let mut c = col + 1;
+                    while c < len {
+                        if line[c] == target {
+                            found = Some(c);
+                            break;
+                        }
+                        c += 1;
+                    }
+                    col = found?;
+                }
+                Some(Pos { row: start.row, col: col.saturating_sub(1).max(start.col.min(col)) })
+            }
+            'F' => {
+                let mut col = start.col;
+                for _ in 0..count {
+                    let mut found = None;
+                    let mut c = col;
+                    while c > 0 {
+                        c -= 1;
+                        if line[c] == target {
+                            found = Some(c);
+                            break;
+                        }
+                    }
+                    col = found?;
+                }
+                Some(Pos { row: start.row, col })
+            }
+            'T' => {
+                let mut col = start.col;
+                for _ in 0..count {
+                    let mut found = None;
+                    let mut c = col;
+                    while c > 0 {
+                        c -= 1;
+                        if line[c] == target {
+                            found = Some(c);
+                            break;
+                        }
+                    }
+                    col = found?;
+                }
+                Some(Pos { row: start.row, col: (col + 1).min(len) })
+            }
+            _ => None,
+        }
     }
 
     fn apply_operator_range(
@@ -1341,17 +1543,21 @@ impl Editor {
             self.clamp_cursor_col();
             if let Some(keys) = self.insert_keys.take() {
                 if !keys.is_empty() {
-                    self.last_change = match self.pending_change_key.take() {
-                        Some((key, count)) => Some(Recorded::Change { key, count, keys }),
-                        None => Some(Recorded::Insert {
+                    self.last_change = if let Some((kind, target, count)) = self.pending_change_find.take() {
+                        Some(Recorded::ChangeFind { kind, target, count, keys })
+                    } else if let Some((key, count)) = self.pending_change_key.take() {
+                        Some(Recorded::Change { key, count, keys })
+                    } else {
+                        Some(Recorded::Insert {
                             entry,
                             count: repeat,
                             keys,
-                        }),
+                        })
                     };
                 }
             }
             self.pending_change_key = None;
+            self.pending_change_find = None;
             return;
         }
         if let Some(keys) = self.insert_keys.as_mut() {
@@ -1720,6 +1926,24 @@ impl Editor {
                 keys,
             } => {
                 self.replay_insert_entry(entry, count);
+                for k in keys {
+                    self.handle_insert(k);
+                }
+                self.handle_insert(Key::Esc);
+            }
+            Recorded::OpFind { op, kind, target, count } => {
+                let start = Pos { row: self.cursor_row, col: self.cursor_col };
+                self.execute_find(
+                    FindReq { kind, count, op: Some(op), start },
+                    target,
+                );
+            }
+            Recorded::ChangeFind { kind, target, count, keys } => {
+                let start = Pos { row: self.cursor_row, col: self.cursor_col };
+                self.execute_find(
+                    FindReq { kind, count, op: Some(Operator::Change), start },
+                    target,
+                );
                 for k in keys {
                     self.handle_insert(k);
                 }
