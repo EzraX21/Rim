@@ -151,6 +151,7 @@ pub struct Editor {
     last_find: Option<(char, char)>,
     text_obj_req: Option<TextObjReq>,
     visual_text_obj_req: Option<(bool, usize, usize)>,
+    op_g_pending: Option<(Operator, usize, usize, usize)>,
 }
 
 struct TextObjReq {
@@ -174,6 +175,7 @@ struct Pending {
     q: bool,
     at: bool,
     at_count: Option<usize>,
+    match_pending: bool,
 }
 
 impl Editor {
@@ -217,6 +219,7 @@ impl Editor {
             last_find: None,
             text_obj_req: None,
             visual_text_obj_req: None,
+            op_g_pending: None,
         })
     }
 
@@ -235,6 +238,20 @@ impl Editor {
             && self.pending.op.is_none();
         if self.recording.is_some() && !self.replaying && !stop_key {
             self.macro_buffer.push(key);
+        }
+        if let Some((op, count, srow, scol)) = self.op_g_pending.take() {
+            if let Key::Char(c) = key {
+                let start = Pos { row: srow, col: scol };
+                let (which, big) = match c {
+                    'e' => ('e', false),
+                    'E' => ('E', true),
+                    _ => return,
+                };
+                let _ = which;
+                let end = self.word_back_end_pos(start, count, big);
+                self.apply_operator_range(op, Key::Char(c), count, start, end, true);
+            }
+            return;
         }
         if self.find_req.is_some() {
             if let Some(req) = self.find_req.take() {
@@ -657,6 +674,18 @@ impl Editor {
         let count = self.pending.count.take();
         let pending_g = std::mem::take(&mut self.pending.g);
 
+        if std::mem::take(&mut self.pending.match_pending) {
+            if let Key::Char(m) = key {
+                if let Some(op) = self.pending.op.take() {
+                    let n = self.pending.op_count.take().unwrap_or(1);
+                    self.operator_match(op, n);
+                } else {
+                    self.match_pairs(m, count.unwrap_or(1));
+                }
+            }
+            return;
+        }
+
         if pending_g {
             match key {
                 Key::Char('~') => {
@@ -724,6 +753,11 @@ impl Editor {
             return;
         }
 
+        if let Key::Char('%') = key {
+            self.match_pairs('%', count.unwrap_or(1));
+            return;
+        }
+
         if key == Key::Char('.') {
             self.repeat_last_change();
             return;
@@ -767,6 +801,32 @@ impl Editor {
             Key::Char('g') if pending_g => {
                 self.cursor_row = 0;
                 self.cursor_col = 0;
+            }
+            Key::Char('e') if pending_g => {
+                let pos = self.word_back_end_pos(
+                    Pos { row: self.cursor_row, col: self.cursor_col },
+                    count.unwrap_or(1),
+                    false,
+                );
+                self.cursor_row = pos.row;
+                self.cursor_col = pos.col;
+            }
+            Key::Char('E') if pending_g => {
+                let pos = self.word_back_end_pos(
+                    Pos { row: self.cursor_row, col: self.cursor_col },
+                    count.unwrap_or(1),
+                    true,
+                );
+                self.cursor_row = pos.row;
+                self.cursor_col = pos.col;
+            }
+            Key::Char('J') if pending_g => {
+                self.join_lines_no_space(count.unwrap_or(1));
+                self.last_change = Some(Recorded::Action {
+                    key: Key::Char('g'),
+                    count: count.unwrap_or(1),
+                    arg: Some('J'),
+                });
             }
             Key::Char('g') => {
                 self.pending.g = true;
@@ -1034,10 +1094,33 @@ impl Editor {
             return;
         }
 
+        if let Key::Char('%') = key {
+            self.operator_match(op, effective);
+            return;
+        }
+
+        if let Key::Char('g') = key {
+            self.op_g_pending = Some((op, effective, start.row, start.col));
+            return;
+        }
+
         let Some((end, inclusive)) = self.operator_motion(key, effective, start, op) else {
             return;
         };
         self.apply_operator_range(op, key, effective, start, end, inclusive);
+    }
+
+    fn operator_match(&mut self, op: Operator, count: usize) {
+        let start = Pos { row: self.cursor_row, col: self.cursor_col };
+        let mut cur = start;
+        for _ in 0..count {
+            let Some(t) = self.match_pair_pos(cur) else {
+                return;
+            };
+            cur = t;
+        }
+        let _ = start;
+        self.apply_operator_range(op, Key::Char('%'), count, start, cur, true);
     }
 
     fn execute_find(&mut self, req: FindReq, target: char) {
@@ -1510,6 +1593,89 @@ impl Editor {
         Some((Pos { row: start, col: 0 }, Pos { row: end, col: 0 }, true))
     }
 
+    fn match_pair_pos(&self, cur: Pos) -> Option<Pos> {
+        let chars: Vec<char> = self.buffer.line(cur.row).chars().collect();
+        if chars.is_empty() {
+            return None;
+        }
+        let here = chars.get(cur.col).copied().unwrap_or('\0');
+        let (open, close, forward) = match here {
+            '(' => ('(', ')', true),
+            '[' => ('[', ']', true),
+            '{' => ('{', '}', true),
+            '<' => ('<', '>', true),
+            ')' => ('(', ')', false),
+            ']' => ('[', ']', false),
+            '}' => ('{', '}', false),
+            '>' => ('<', '>', false),
+            _ => {
+                let mut found = None;
+                let mut c = cur.col;
+                while c < chars.len() {
+                    if "()[]{}<>".contains(chars[c]) {
+                        found = Some(c);
+                        break;
+                    }
+                    c += 1;
+                }
+                let c = found?;
+                let ch = chars[c];
+                let pair = match ch {
+                    '(' => ('(', ')', true),
+                    '[' => ('[', ']', true),
+                    '{' => ('{', '}', true),
+                    '<' => ('<', '>', true),
+                    _ => return None,
+                };
+                return self.scan_pair(Pos { row: cur.row, col: c }, pair.0, pair.1, pair.2);
+            }
+        };
+        self.scan_pair(cur, open, close, forward)
+    }
+
+    fn scan_pair(&self, from: Pos, open: char, close: char, forward: bool) -> Option<Pos> {
+        let mut stack = 0i32;
+        let mut pos = from;
+        loop {
+            if pos != from {
+                let ch = self.char_at(pos);
+                if forward {
+                    if ch == open {
+                        stack += 1;
+                    } else if ch == close {
+                        if stack == 0 {
+                            return Some(pos);
+                        }
+                        stack -= 1;
+                    }
+                } else if ch == close {
+                    stack += 1;
+                } else if ch == open {
+                    if stack == 0 {
+                        return Some(pos);
+                    }
+                    stack -= 1;
+                }
+            }
+            pos = if forward { self.inc_pos(pos)? } else { self.dec_pos(pos)? };
+        }
+    }
+
+    fn match_pairs(&mut self, target: char, count: usize) {
+        let mut cur = Pos { row: self.cursor_row, col: self.cursor_col };
+        for _ in 0..count {
+            let Some(t) = self.match_pair_pos(cur) else {
+                return;
+            };
+            cur = t;
+            if self.char_at(cur) == target {
+                break;
+            }
+        }
+        self.cursor_row = cur.row;
+        self.cursor_col = cur.col;
+    }
+
     fn operator_motion(
         &mut self,
         key: Key,
@@ -1706,8 +1872,9 @@ impl Editor {
         pos
     }
 
-    fn word_end_pos(&self, start: Pos, count: usize, _stop: bool) -> Pos {
+    fn word_end_pos(&self, start: Pos, count: usize, stop: bool) -> Pos {
         let mut pos = start;
+        let mut stop = stop;
         for _ in 0..count {
             let sclass = self.char_class(pos);
             let Some(next) = self.inc_pos(pos) else {
@@ -1715,18 +1882,14 @@ impl Editor {
             };
             pos = next;
             if self.char_class(pos) == sclass && sclass != 0 {
-                let cls = sclass;
-                while self.char_class(pos) == cls {
+                while self.char_class(pos) == sclass {
                     match self.inc_pos(pos) {
                         Some(n) => pos = n,
                         None => return self.dec_pos(pos).unwrap_or(pos),
                     }
                 }
-            } else {
-                loop {
-                    if self.char_class(pos) != 0 {
-                        break;
-                    }
+            } else if !stop || sclass == 0 {
+                while self.char_class(pos) == 0 {
                     match self.inc_pos(pos) {
                         Some(n) => pos = n,
                         None => return self.dec_pos(pos).unwrap_or(pos),
@@ -1743,8 +1906,83 @@ impl Editor {
             if let Some(p) = self.dec_pos(pos) {
                 pos = p;
             }
+            stop = false;
         }
         pos
+    }
+
+    fn word_back_end_pos(&self, start: Pos, count: usize, big: bool) -> Pos {
+        let class = |ch: char| -> u8 {
+            if ch.is_whitespace() || ch == '\0' {
+                0
+            } else if big {
+                1
+            } else if ch.is_alphanumeric() || ch == '_' {
+                2
+            } else {
+                1
+            }
+        };
+        let cls = |p: Pos| class(self.char_at(p));
+        let mut pos = start;
+        for _ in 0..count {
+            let sclass = cls(pos);
+            let Some(mut prev) = self.dec_pos(pos) else {
+                return pos;
+            };
+            if sclass != 0 {
+                while cls(prev) == sclass {
+                    match self.dec_pos(prev) {
+                        Some(n) => prev = n,
+                        None => {
+                            pos = prev;
+                            return pos;
+                        }
+                    }
+                }
+            }
+            while cls(prev) == 0 {
+                if prev.col == 0 && self.line_len_at(prev.row) == 0 {
+                    break;
+                }
+                match self.dec_pos(prev) {
+                    Some(n) => prev = n,
+                    None => {
+                        pos = prev;
+                        return pos;
+                    }
+                }
+            }
+            pos = prev;
+        }
+        pos
+    }
+
+    fn char_at(&self, pos: Pos) -> char {
+        self.buffer
+            .line(pos.row)
+            .chars()
+            .nth(pos.col)
+            .unwrap_or('\0')
+    }
+
+    fn join_lines_no_space(&mut self, count: usize) {
+        if self.cursor_row + 1 >= self.buffer.line_count() {
+            return;
+        }
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        let col = self.cursor_col;
+        let mut joined = count.saturating_sub(1).max(1);
+        while joined > 0 && self.cursor_row + 1 < self.buffer.line_count() {
+            let next = self.buffer.line(self.cursor_row + 1).to_string();
+            let next = next.trim_start().to_string();
+            self.buffer.insert_str(self.cursor_row, self.line_len(), &next);
+            self.buffer.delete_line(self.cursor_row + 1);
+            joined -= 1;
+        }
+        self.cursor_col = col;
+        self.clamp_cursor_col();
+        self.history.seal();
     }
 
     fn apply_linewise(&mut self, op: Operator, start_row: usize, count: usize) {
@@ -2231,7 +2469,8 @@ impl Editor {
             return;
         }
         self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
-        let mut joined = count;
+        let mut joined = count.saturating_sub(1).max(1);
+        let mut first = true;
         while joined > 0 && self.cursor_row + 1 < self.buffer.line_count() {
             let next = self.buffer.line(self.cursor_row + 1).to_string();
             let next = next.trim_start().to_string();
@@ -2241,6 +2480,10 @@ impl Editor {
             }
             self.buffer.insert_str(self.cursor_row, self.line_len(), &next);
             self.buffer.delete_line(self.cursor_row + 1);
+            if first {
+                self.cursor_col = cur_len.min(self.line_len().saturating_sub(1));
+                first = false;
+            }
             joined -= 1;
         }
         self.history.seal();
@@ -2424,6 +2667,11 @@ impl Editor {
             Recorded::Action { key, count, arg } => match key {
                 Key::Char('x') => self.delete_forward_n(count),
                 Key::Char('J') => self.join_lines(count),
+                Key::Char('g') => {
+                    if arg == Some('J') {
+                        self.join_lines_no_space(count);
+                    }
+                }
                 Key::Char('~') => self.toggle_case(count),
                 Key::Char('r') => {
                     if let Some(ch) = arg {
@@ -2490,94 +2738,38 @@ impl Editor {
     }
 
     fn move_word_forward_n(&mut self, count: usize) {
-        for _ in 0..count {
-            self.move_word_forward();
-        }
+        let start = Pos { row: self.cursor_row, col: self.cursor_col };
+        let end = self.word_forward_pos(start, count);
+        let (pos, _) = self.adjust_cursor(start, end);
+        self.cursor_row = pos.row;
+        self.cursor_col = pos.col;
     }
 
     fn move_word_forward(&mut self) {
-        let len = self.line_len();
-        let mut col = self.cursor_col;
-        let line = self.buffer.line(self.cursor_row);
-        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
-
-        let current_is_word = line.chars().nth(col).map(is_word).unwrap_or(false);
-        if current_is_word {
-            while col < len && line.chars().nth(col).map(is_word).unwrap_or(false) {
-                col += 1;
-            }
-        }
-        while col < len && !line.chars().nth(col).map(is_word).unwrap_or(false) {
-            col += 1;
-        }
-
-        if col >= len && self.cursor_row + 1 < self.buffer.line_count() {
-            self.cursor_row += 1;
-            self.cursor_col = 0;
-            let next = self.buffer.line(self.cursor_row);
-            let next_len = next.chars().count();
-            let mut c = 0;
-            while c < next_len && !next.chars().nth(c).map(is_word).unwrap_or(false) {
-                c += 1;
-            }
-            self.cursor_col = c.min(next_len.saturating_sub(1));
-        } else {
-            self.cursor_col = col.min(len.saturating_sub(1));
-        }
+        self.move_word_forward_n(1);
     }
 
     fn move_word_backward_n(&mut self, count: usize) {
-        for _ in 0..count {
-            self.move_word_backward();
-        }
+        let start = Pos { row: self.cursor_row, col: self.cursor_col };
+        let end = self.word_backward_pos(start, count);
+        self.cursor_row = end.row;
+        self.cursor_col = end.col;
     }
 
     fn move_word_backward(&mut self) {
-        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
-        if self.cursor_col == 0 {
-            if self.cursor_row == 0 {
-                return;
-            }
-            self.cursor_row -= 1;
-            self.cursor_col = self.line_len().saturating_sub(1);
-            return;
-        }
-        let line = self.buffer.line(self.cursor_row);
-        let mut col = self.cursor_col;
-        while col > 0 && !line.chars().nth(col - 1).map(is_word).unwrap_or(false) {
-            col -= 1;
-        }
-        while col > 0 && line.chars().nth(col - 1).map(is_word).unwrap_or(false) {
-            col -= 1;
-        }
-        self.cursor_col = col;
+        self.move_word_backward_n(1);
     }
 
     fn move_word_end_n(&mut self, count: usize) {
-        for _ in 0..count {
-            self.move_word_end();
-        }
+        let start = Pos { row: self.cursor_row, col: self.cursor_col };
+        let end = self.word_end_pos(start, count, false);
+        let (pos, _) = self.adjust_cursor(start, end);
+        self.cursor_row = pos.row;
+        self.cursor_col = pos.col;
     }
 
     fn move_word_end(&mut self) {
-        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
-        let len = self.line_len();
-        let line = self.buffer.line(self.cursor_row);
-        let mut col = self.cursor_col;
-        if col < len && line.chars().nth(col).map(is_word).unwrap_or(false) {
-            while col + 1 < len && line.chars().nth(col + 1).map(is_word).unwrap_or(false) {
-                col += 1;
-            }
-            self.cursor_col = col;
-            return;
-        }
-        while col < len && !line.chars().nth(col).map(is_word).unwrap_or(false) {
-            col += 1;
-        }
-        while col < len && line.chars().nth(col).map(is_word).unwrap_or(false) {
-            col += 1;
-        }
-        self.cursor_col = col.saturating_sub(1).min(len.saturating_sub(1));
+        self.move_word_end_n(1);
     }
 
     pub fn search_matches(&self, row: usize) -> Vec<(usize, usize)> {
