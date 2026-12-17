@@ -16,7 +16,7 @@ English | [中文](README.md)
 - **Dot-repeat** — repeat the last change with `.`, including visual-mode changes
 - **Undo/redo** — snapshot-based history with cursor restoration
 - **Search** — regex search (`/`, `?`), `n`/`N`, match highlighting, `:noh`
-- **Editing commands** — `x`, `r`, `~`, `J`, `gJ`, `p`/`P`
+- **Editing commands** — `x`, `X`, `r`, `~`, `D`, `C`, `Y`, `S`, `s`, `J`, `gJ`, `p`/`P`
 - **Embedded Lua plugins** — define custom commands and hook editor events via a `vim` Lua API
 - **UTF-8 and display-width aware** — uses `ropey` for the buffer and `unicode-width` for rendering
 
@@ -43,6 +43,7 @@ Key bindings follow Vim. Some notable commands:
 | `i`, `a`, `I`, `A`, `o`, `O` | Enter Insert mode |
 | `v`, `V`, `<C-v>` | Visual, Visual Line, Visual Block mode |
 | `d`, `y`, `c` | Delete, yank, change operators |
+| `D`, `C`, `Y`, `S`, `s`, `X` | Delete/change/yank to end of line, substitute line, substitute char, delete before cursor |
 | `g~`, `gu`, `gU` | Toggle, lower, upper case operators |
 | `>`, `<` | Indent, dedent (with counts and in visual mode) |
 | `f`/`F`/`t`/`T` | Find character in line |

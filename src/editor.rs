@@ -127,6 +127,7 @@ pub struct Editor {
     curswant: usize,
     set_curswant: bool,
     beep: bool,
+    autoindent: bool,
     visual_capture: Option<Vec<Key>>,
     pending_visual_keys: Option<Vec<Key>>,
     pub offset_row: usize,
@@ -220,6 +221,7 @@ impl Editor {
             pending_change_find: None,
             pending_text_obj: None,
             block_insert_rows: None,
+            autoindent: false,
             last_search: String::new(),
             search_backwards: false,
             search_re: None,
@@ -469,6 +471,7 @@ impl Editor {
         self.cursor_row = top;
         self.cursor_col = col.min(self.line_len());
         self.block_insert_rows = Some((top, bottom, col, left));
+        self.autoindent = false;
         self.insert_keys = Some(Vec::new());
     }
 
@@ -581,6 +584,7 @@ impl Editor {
                 self.set_curswant = true;
                 if op == Operator::Change {
                     self.mode = Mode::Insert;
+                    self.autoindent = false;
                     self.insert_keys = Some(Vec::new());
                     self.block_insert_rows = Some((top, bottom, cursor_col, cursor_col));
                 } else {
@@ -1148,6 +1152,12 @@ impl Editor {
             Key::Char('d') => self.begin_operator(Operator::Delete, count),
             Key::Char('y') => self.begin_operator(Operator::Yank, count),
             Key::Char('c') => self.begin_operator(Operator::Change, count),
+            Key::Char('D') => self.handle_operator_key(Operator::Delete, Key::Char('D'), count),
+            Key::Char('C') => self.handle_operator_key(Operator::Change, Key::Char('C'), count),
+            Key::Char('Y') => self.handle_operator_key(Operator::Yank, Key::Char('Y'), count),
+            Key::Char('S') => self.handle_operator_key(Operator::Change, Key::Char('S'), count),
+            Key::Char('s') => self.handle_operator_key(Operator::Change, Key::Char('s'), count),
+            Key::Char('X') => self.handle_operator_key(Operator::Delete, Key::Char('X'), count),
             Key::Char('>') => self.begin_operator(Operator::Indent, count),
             Key::Char('<') => self.begin_operator(Operator::Dedent, count),
             Key::Char('p') => self.put(count.unwrap_or(1), true),
@@ -1272,6 +1282,45 @@ impl Editor {
             row: self.cursor_row,
             col: self.cursor_col,
         };
+
+        if let Key::Char('S') = key {
+            let last = self.buffer.line_count().saturating_sub(1);
+            if effective > 1 && start.row >= last {
+                return;
+            }
+            let target_row = (start.row + effective - 1).min(last);
+            let line_count = target_row - start.row + 1;
+            self.apply_linewise(op, start.row, line_count, old_col);
+            self.record_op(op, key, effective);
+            return;
+        }
+
+        if matches!(key, Key::Char('D') | Key::Char('C') | Key::Char('Y')) {
+            let last = self.buffer.line_count().saturating_sub(1);
+            self.curswant = MAXCOL;
+            self.set_curswant = false;
+            if effective > 1 && start.row >= last {
+                self.beep = true;
+                return;
+            }
+            let row = (start.row + effective - 1).min(last);
+            let len = self.line_len_at(row);
+            let end = Pos { row, col: len.saturating_sub(1) };
+            self.apply_operator_range(op, key, effective, start, end, true);
+            return;
+        }
+
+        if let Key::Char('X') = key {
+            let removed = effective.min(start.col);
+            if removed == 0 {
+                return;
+            }
+            let from = Pos { row: start.row, col: start.col - removed };
+            let to = Pos { row: start.row, col: start.col - 1 };
+            self.apply_charwise(op, from, to, old_col);
+            self.record_op(op, key, effective);
+            return;
+        }
 
         if matches!(
             key,
@@ -1516,6 +1565,28 @@ impl Editor {
     ) {
         let old_col = self.curswant;
         let is_shift = matches!(op, Operator::Indent | Operator::Dedent);
+        if !inclusive
+            && start == end
+            && matches!(op, Operator::Delete | Operator::Yank | Operator::Change)
+        {
+            match op {
+                Operator::Change => {
+                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                    self.cursor_row = start.row;
+                    self.cursor_col = start.col;
+                    self.mode = Mode::Insert;
+                    self.autoindent = false;
+                    self.insert_keys = Some(Vec::new());
+                    self.record_op(op, key, count);
+                }
+                Operator::Yank => {
+                    self.store_register(Register::Charwise(String::new()));
+                    self.status = "yanked".to_string();
+                }
+                _ => {}
+            }
+            return;
+        }
         let end_len = self.line_len_at(end.row);
         if end > start && end.col == end_len && end.col > 0 {
             end.col -= 1;
@@ -1968,15 +2039,23 @@ impl Editor {
                 let steps = count.min(max);
                 Some((Pos { row: start.row, col: start.col - steps }, false))
             }
-            Key::Char('l') | Key::Right | Key::Char(' ') => {
+            Key::Char('l') | Key::Right | Key::Char(' ') | Key::Char('s') => {
                 let len = self.line_len_at(start.row);
                 let target = (start.col + count).min(len);
                 Some((Pos { row: start.row, col: target }, false))
             }
             Key::Char('0') | Key::Home => Some((Pos { row: start.row, col: 0 }, false)),
             Key::Char('$') | Key::End => {
-                let len = self.line_len_at(start.row);
-                Some((Pos { row: start.row, col: len.saturating_sub(1) }, true))
+                self.curswant = MAXCOL;
+                self.set_curswant = false;
+                let last = self.buffer.line_count().saturating_sub(1);
+                if count > 1 && start.row >= last {
+                    self.beep = true;
+                    return None;
+                }
+                let row = (start.row + count - 1).min(last);
+                let len = self.line_len_at(row);
+                Some((Pos { row, col: len.saturating_sub(1) }, true))
             }
             Key::Char('w') => {
                 if op == Operator::Change && !self.is_blank_at(start) {
@@ -2383,6 +2462,7 @@ impl Editor {
                 self.cursor_row = start_row;
                 self.cursor_col = prefix.chars().count();
                 self.mode = Mode::Insert;
+                self.autoindent = true;
                 self.insert_keys = Some(Vec::new());
             }
             Operator::ToggleCase | Operator::Upper | Operator::Lower => {}
@@ -2410,6 +2490,21 @@ impl Editor {
         let (from, to) = order(start, end);
         let text = self.range_text(from, to);
         if text.is_empty() {
+            match op {
+                Operator::Yank => {
+                    self.store_register(Register::Charwise(String::new()));
+                    self.status = "yanked".to_string();
+                }
+                Operator::Change => {
+                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                    self.cursor_row = from.row;
+                    self.cursor_col = from.col;
+                    self.mode = Mode::Insert;
+                    self.autoindent = false;
+                    self.insert_keys = Some(Vec::new());
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -2434,6 +2529,7 @@ impl Editor {
                 self.cursor_row = from.row;
                 self.cursor_col = from.col;
                 self.mode = Mode::Insert;
+                self.autoindent = false;
                 self.insert_keys = Some(Vec::new());
             }
             Operator::ToggleCase | Operator::Upper | Operator::Lower => {}
@@ -2483,10 +2579,11 @@ impl Editor {
         let last_chars: Vec<char> = self.buffer.line(to.row).chars().collect();
         let suffix_start = (to.col + 1).min(last_chars.len());
         let suffix: String = last_chars[suffix_start..].iter().collect();
-        for row in (from.row..=to.row).rev() {
-            self.buffer.delete_line(row);
+        let remove_count = to.row - from.row;
+        for _ in 0..remove_count {
+            self.buffer.delete_line(from.row);
         }
-        self.buffer.insert_lines(from.row, &[format!("{prefix}{suffix}")]);
+        self.buffer.set_line(from.row, format!("{prefix}{suffix}"));
     }
 
     fn finish_block_insert(&mut self) {
@@ -2528,6 +2625,17 @@ impl Editor {
             let _ = &self.insert_entry;
             let repeat = std::mem::replace(&mut self.insert_repeat, 1);
             let entry = self.insert_entry.take().unwrap_or(Key::Char('i'));
+            if self.autoindent {
+                self.autoindent = false;
+                let row = self.cursor_row;
+                if row < self.buffer.line_count() {
+                    let line: String = self.buffer.line(row).to_string();
+                    if !line.is_empty() && line.chars().all(|c| c.is_whitespace()) {
+                        self.buffer.set_line(row, String::new());
+                    }
+                }
+                self.cursor_col = 0;
+            }
             self.history.seal();
             self.mode = Mode::Normal;
             if let Some(col) = block_cursor {
@@ -2558,6 +2666,12 @@ impl Editor {
                             keys,
                         })
                     };
+                } else if let Some((kind, target, count)) = self.pending_change_find.take() {
+                    self.last_change = Some(Recorded::ChangeFind { kind, target, count, keys });
+                } else if let Some((obj, around, count)) = self.pending_text_obj.take() {
+                    self.last_change = Some(Recorded::ChangeTextObj { obj, around, count, keys });
+                } else if let Some((key, count)) = self.pending_change_key.take() {
+                    self.last_change = Some(Recorded::Change { key, count, keys });
                 }
             }
             self.pending_change_key = None;
@@ -2573,16 +2687,27 @@ impl Editor {
             Key::Ctrl('q') => self.should_quit = true,
             Key::Ctrl('u') => self.undo(),
             Key::Char(ch) => {
+                self.autoindent = false;
                 self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
                 self.insert_char(ch);
             }
             Key::Enter => {
+                self.autoindent = false;
                 self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
                 self.newline();
             }
             Key::Backspace => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
-                self.backspace();
+                if self.autoindent {
+                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                    let row = self.cursor_row;
+                    if row < self.buffer.line_count() {
+                        self.buffer.set_line(row, String::new());
+                    }
+                    self.cursor_col = 0;
+                } else {
+                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                    self.backspace();
+                }
             }
             Key::Delete => {
                 self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
@@ -2595,6 +2720,7 @@ impl Editor {
             Key::Home => self.cursor_col = 0,
             Key::End => self.cursor_col = self.line_len(),
             Key::Tab => {
+                self.autoindent = false;
                 self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
                 self.insert_char('\t');
             }
@@ -3393,9 +3519,13 @@ impl Editor {
 
     fn dollar_motion(&mut self, count: usize) {
         let last = self.buffer.line_count().saturating_sub(1);
-        self.cursor_row = (self.cursor_row + count.saturating_sub(1)).min(last);
         self.curswant = MAXCOL;
         self.set_curswant = false;
+        if count > 1 && self.cursor_row >= last {
+            self.beep = true;
+            return;
+        }
+        self.cursor_row = (self.cursor_row + count.saturating_sub(1)).min(last);
         let one_more = self.one_more();
         self.cursor_col = self.coladvance_on_row(self.cursor_row, MAXCOL, one_more);
     }
