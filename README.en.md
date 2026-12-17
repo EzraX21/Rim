@@ -9,8 +9,8 @@ English | [中文](README.md)
 - **Modal editing** — Normal, Insert, Command, Search, Visual, Visual Line, and Visual Block modes
 - **Vim-style motions** — `h/j/k/l`, `w/b/e`, `W/B/E`, `ge/gE`, `f/F/t/T`, `;`, `,`, `0`, `$`, `gg`, `G`, `%` (bracket matching)
 - **Operators and counts** — `d`, `y`, `c`, `>`, `<`, `g~`, `gu`, `gU`, with counts, motions, and text objects
-- **Text objects** — `iw`/`aw`, `iW`/`aW`, quotes (`"`, `'`, `` ` ``), brackets (`()`, `[]`, `{}`, `<>`), paragraphs (`ip`/`ap`)
-- **Visual mode** — characterwise, linewise, and blockwise selection with counted motions, delete, yank, change, put, block insert, indent (`>`/`<`), and case conversion (`~`/`U`/`u`)
+- **Text objects** — `iw`/`aw`, `iW`/`aW` (with counts such as `2iw`, `2aw`), quotes (`"`, `'`, `` ` ``), brackets (`()`, `[]`, `{}`, `<>`), paragraphs (`ip`/`ap`)
+- **Visual mode** — characterwise, linewise, and blockwise selection with counted motions, text objects (including line/block modes and extending an existing selection), delete, yank, change, put, block insert, indent (`>`/`<`), and case conversion (`~`/`U`/`u`)
 - **Registers** — unnamed and named registers (`"a`–`"z`), with uppercase append
 - **Macros** — record and replay with `q{reg}`, `@{reg}`, `@@`
 - **Dot-repeat** — repeat the last change with `.`, including visual-mode changes

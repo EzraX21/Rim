@@ -119,6 +119,12 @@ pub struct Pos {
     pub col: usize,
 }
 
+struct TextObjOutcome {
+    range: Option<(Pos, Pos, bool, bool)>,
+    anchor: Option<Pos>,
+    cursor: Pos,
+}
+
 pub struct Editor {
     pub buffer: Buffer,
     pub mode: Mode,
@@ -181,6 +187,7 @@ struct Pending {
     g: bool,
     op: Option<Operator>,
     op_count: Option<usize>,
+    op_suffix: Option<usize>,
     op_count_digits: bool,
     r: bool,
     r_count: Option<usize>,
@@ -316,11 +323,26 @@ impl Editor {
         }
         if let Some((around, srow, scol, count)) = self.visual_text_obj_req.take() {
             if let Key::Char(obj) = key {
-                if let Some((lo, hi, _)) = self.text_obj_range(Pos { row: srow, col: scol }, obj, around, count) {
-                    self.visual_anchor = Some(lo);
-                    self.cursor_row = hi.row;
-                    self.cursor_col = hi.col;
-                    self.mode = Mode::Visual;
+                let outcome = self.text_obj_range(
+                    Pos { row: srow, col: scol },
+                    self.visual_anchor,
+                    obj,
+                    around,
+                    count,
+                );
+                if let Some(anchor) = outcome.anchor {
+                    self.visual_anchor = Some(anchor);
+                }
+                self.cursor_row = outcome.cursor.row;
+                self.cursor_col = outcome.cursor.col;
+                self.set_curswant = true;
+                if outcome.range.is_some() {
+                    let word = matches!(obj, 'w' | 'W');
+                    match self.mode {
+                        Mode::VisualLine => self.mode = Mode::Visual,
+                        Mode::VisualBlock if !word => self.mode = Mode::Visual,
+                        _ => {}
+                    }
                 }
             }
             self.finish_key(before, key);
@@ -415,6 +437,10 @@ impl Editor {
             Key::Char('p') | Key::Char('P') => self.visual_block_put(),
             Key::Char('I') => self.visual_block_insert(true),
             Key::Char('A') => self.visual_block_insert(false),
+            Key::Char('i') | Key::Char('a') => {
+                let around = key == Key::Char('a');
+                self.visual_text_obj_req = Some((around, self.cursor_row, self.cursor_col, count));
+            }
             Key::Char('o') => {
                 if let Some(anchor) = self.visual_anchor {
                     self.visual_anchor = Some(Pos {
@@ -677,6 +703,10 @@ impl Editor {
             Key::Char('~') => self.visual_line_operator(Operator::ToggleCase),
             Key::Char('U') => self.visual_line_operator(Operator::Upper),
             Key::Char('u') => self.visual_line_operator(Operator::Lower),
+            Key::Char('i') | Key::Char('a') => {
+                let around = key == Key::Char('a');
+                self.visual_text_obj_req = Some((around, self.cursor_row, self.cursor_col, count));
+            }
             Key::Char('o') => {
                 if let Some(anchor) = self.visual_anchor {
                     self.visual_anchor = Some(Pos {
@@ -930,12 +960,12 @@ impl Editor {
             && (self.pending.op_count_digits || ch != '0')
         {
             let digit = ch.to_digit(10).unwrap() as usize;
-            let current = self.pending.op_count.unwrap_or(0);
+            let current = self.pending.op_suffix.unwrap_or(0);
             if !self.pending.op_count_digits {
-                self.pending.op_count = Some(digit);
+                self.pending.op_suffix = Some(digit);
                 self.pending.op_count_digits = true;
             } else {
-                self.pending.op_count = Some(current * 10 + digit);
+                self.pending.op_suffix = Some(current * 10 + digit);
             }
             return;
         }
@@ -946,7 +976,8 @@ impl Editor {
         if std::mem::take(&mut self.pending.match_pending) {
             if let Key::Char(m) = key {
                 if let Some(op) = self.pending.op.take() {
-                    let n = self.pending.op_count.take().unwrap_or(1);
+                    let n = self.pending.op_count.take().unwrap_or(1)
+                        * self.pending.op_suffix.take().unwrap_or(1);
                     self.operator_match(op, n);
                 } else {
                     self.match_pairs(m, count.unwrap_or(1));
@@ -1299,24 +1330,22 @@ impl Editor {
     fn begin_operator(&mut self, op: Operator, count: Option<usize>) {
         self.pending.op = Some(op);
         self.pending.op_count = count;
+        self.pending.op_suffix = None;
         self.pending.op_count_digits = false;
     }
 
     fn clear_pending(&mut self) {
         self.pending.op = None;
         self.pending.op_count = None;
+        self.pending.op_suffix = None;
         self.pending.op_count_digits = false;
         self.pending.count = None;
     }
 
     fn handle_operator_key(&mut self, op: Operator, key: Key, count: Option<usize>) {
-        let op_count = self.pending.op_count;
-        let effective = match (op_count, count) {
-            (Some(a), Some(b)) => a * b,
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => 1,
-        };
+        let effective = self.pending.op_count.unwrap_or(1)
+            * self.pending.op_suffix.unwrap_or(1)
+            * count.unwrap_or(1);
         let old_col = self.curswant;
 
         if key == Key::Esc {
@@ -1727,7 +1756,9 @@ impl Editor {
 
     fn execute_text_obj(&mut self, req: TextObjReq, obj: char) {
         let cur = Pos { row: req.start_row, col: req.start_col };
-        let Some((lo, hi, linewise)) = self.text_obj_range(cur, obj, req.around, req.count) else {
+        let Some((lo, hi, linewise, inclusive_end)) =
+            self.text_obj_range(cur, None, obj, req.around, req.count).range
+        else {
             return;
         };
         let target = self.curswant;
@@ -1740,7 +1771,7 @@ impl Editor {
             self.record_text_obj(req, obj);
             return;
         }
-        self.apply_charwise(req.op, lo, hi, target, true);
+        self.apply_charwise(req.op, lo, hi, target, inclusive_end);
         self.record_text_obj(req, obj);
     }
 
@@ -1769,85 +1800,148 @@ impl Editor {
     fn text_obj_range(
         &self,
         cur: Pos,
+        anchor: Option<Pos>,
         obj: char,
         around: bool,
         count: usize,
-    ) -> Option<(Pos, Pos, bool)> {
+    ) -> TextObjOutcome {
+        let wrapped = |r: Option<(Pos, Pos, bool)>| match r {
+            Some((lo, hi, linewise)) => TextObjOutcome {
+                range: Some((lo, hi, linewise, true)),
+                anchor: Some(lo),
+                cursor: hi,
+            },
+            None => TextObjOutcome { range: None, anchor: None, cursor: cur },
+        };
         match obj {
-            'w' => self.word_text_obj(cur, around, false),
-            'W' => self.word_text_obj(cur, around, true),
-            '"' => self.quote_text_obj(cur, '"', around),
-            '\'' => self.quote_text_obj(cur, '\'', around),
-            '`' => self.quote_text_obj(cur, '`', around),
-            '(' | ')' | 'b' => self.bracket_text_obj(cur, '(', ')', around),
-            '[' | ']' => self.bracket_text_obj(cur, '[', ']', around),
-            '{' | '}' | 'B' => self.bracket_text_obj(cur, '{', '}', around),
-            '<' | '>' => self.bracket_text_obj(cur, '<', '>', around),
-            'p' => self.paragraph_text_obj(cur, around, count),
-            _ => None,
+            'w' => self.word_text_obj(cur, anchor, around, false, count),
+            'W' => self.word_text_obj(cur, anchor, around, true, count),
+            '"' => wrapped(self.quote_text_obj(cur, '"', around)),
+            '\'' => wrapped(self.quote_text_obj(cur, '\'', around)),
+            '`' => wrapped(self.quote_text_obj(cur, '`', around)),
+            '(' | ')' | 'b' => wrapped(self.bracket_text_obj(cur, '(', ')', around)),
+            '[' | ']' => wrapped(self.bracket_text_obj(cur, '[', ']', around)),
+            '{' | '}' | 'B' => wrapped(self.bracket_text_obj(cur, '{', '}', around)),
+            '<' | '>' => wrapped(self.bracket_text_obj(cur, '<', '>', around)),
+            'p' => wrapped(self.paragraph_text_obj(cur, around, count)),
+            _ => TextObjOutcome { range: None, anchor: None, cursor: cur },
         }
     }
 
-    fn word_text_obj(&self, cur: Pos, around: bool, big: bool) -> Option<(Pos, Pos, bool)> {
-        let line: Vec<char> = self.buffer.line(cur.row).chars().collect();
-        if line.is_empty() {
-            return None;
-        }
-        let class = |ch: char| -> u8 {
-            if ch.is_whitespace() {
-                0
-            } else if big || !(ch.is_alphanumeric() || ch == '_') {
-                1
-            } else {
-                2
-            }
+    fn word_text_obj(
+        &self,
+        cur: Pos,
+        anchor: Option<Pos>,
+        around: bool,
+        big: bool,
+        count: usize,
+    ) -> TextObjOutcome {
+        let mut pos = cur;
+        let mut inclusive = true;
+        let mut include_white = false;
+        let cls_at = |p: Pos| self.char_class(p, big);
+        let mut start_pos: Option<Pos> = None;
+        let mut remaining = count;
+        let initial = match anchor {
+            None => true,
+            Some(a) => a == cur,
         };
-        let col = cur.col.min(line.len() - 1);
-        let mut start = col;
-        let mut end = col;
-        if class(line[col]) == 0 {
-            while start > 0 && class(line[start]) == 0 && start > 0 {
-                start -= 1;
-            }
-            if class(line[start]) == 0 {
-                return None;
-            }
-            while end + 1 < line.len() && class(line[end + 1]) == 0 {
-                end += 1;
-            }
-            if around {
-                while end + 1 < line.len() && class(line[end + 1]) == 0 {
-                    end += 1;
+        if initial {
+            let sclass = cls_at(pos);
+            loop {
+                if pos.col == 0 {
+                    break;
                 }
-                return Some((Pos { row: cur.row, col: start }, Pos { row: cur.row, col: end }, false));
+                self.dec_raw(&mut pos);
+                if cls_at(pos) != sclass {
+                    self.inc_raw(&mut pos);
+                    break;
+                }
             }
-            return Some((Pos { row: cur.row, col: start }, Pos { row: cur.row, col: end }, false));
-        }
-        let target = class(line[col]);
-        while start > 0 && class(line[start - 1]) == target {
-            start -= 1;
-        }
-        while end + 1 < line.len() && class(line[end + 1]) == target {
-            end += 1;
-        }
-        if around {
-            let mut tail = end;
-            while tail + 1 < line.len() && class(line[tail + 1]) == 0 {
-                tail += 1;
-            }
-            if tail != end {
-                end = tail;
+            let sp = pos;
+            if (cls_at(pos) == 0) == around {
+                if !self.end_word_raw(&mut pos, 1, big, true, true) {
+                    return TextObjOutcome { range: None, anchor: None, cursor: pos };
+                }
             } else {
-                let word_start = start;
-                while start > 0 && class(line[start - 1]) == 0 {
-                    start -= 1;
+                self.fwd_word_raw(&mut pos, 1, big, true);
+                if pos.col == 0 {
+                    self.decl_raw(&mut pos);
+                } else {
+                    self.oneleft_raw(&mut pos);
                 }
-                if start == 0 {
-                    start = word_start;
+                if around {
+                    include_white = true;
                 }
             }
+            start_pos = Some(sp);
+            remaining = remaining.saturating_sub(1);
         }
-        Some((Pos { row: cur.row, col: start }, Pos { row: cur.row, col: end }, false))
+        let visual_start = start_pos.or(anchor);
+        while remaining > 0 {
+            inclusive = true;
+            if let Some(vs) = visual_start
+                && pos < vs
+            {
+                if self.decl_raw(&mut pos) == -1 {
+                    return TextObjOutcome { range: None, anchor: start_pos, cursor: pos };
+                }
+                if around != (cls_at(pos) != 0) {
+                    if !self.bck_word_raw(&mut pos, 1, big, true) {
+                        return TextObjOutcome { range: None, anchor: start_pos, cursor: pos };
+                    }
+                } else {
+                    if !self.bckend_word_raw(&mut pos, 1, big, true) {
+                        return TextObjOutcome { range: None, anchor: start_pos, cursor: pos };
+                    }
+                    self.incl_raw(&mut pos);
+                }
+            } else {
+                if self.incl_raw(&mut pos) == -1 {
+                    return TextObjOutcome { range: None, anchor: start_pos, cursor: pos };
+                }
+                if around != (cls_at(pos) == 0) {
+                    if !self.fwd_word_raw(&mut pos, 1, big, true) && remaining > 1 {
+                        return TextObjOutcome { range: None, anchor: start_pos, cursor: pos };
+                    }
+                    if !self.oneleft_raw(&mut pos) {
+                        inclusive = false;
+                    }
+                } else if !self.end_word_raw(&mut pos, 1, big, true, true) {
+                    return TextObjOutcome { range: None, anchor: start_pos, cursor: pos };
+                }
+            }
+            remaining -= 1;
+        }
+        if include_white && (cls_at(pos) != 0 || (pos.col == 0 && !inclusive)) {
+            let saved = pos;
+            let mut sp = start_pos.unwrap_or(saved);
+            pos = sp;
+            if self.oneleft_raw(&mut pos) {
+                let sc = cls_at(pos);
+                loop {
+                    if pos.col == 0 {
+                        break;
+                    }
+                    self.dec_raw(&mut pos);
+                    if cls_at(pos) != sc {
+                        self.inc_raw(&mut pos);
+                        break;
+                    }
+                }
+                if cls_at(pos) == 0 && pos.col > 0 {
+                    sp = pos;
+                }
+            }
+            start_pos = Some(sp);
+            pos = saved;
+        }
+        let lo = start_pos.or(anchor).unwrap_or(pos);
+        TextObjOutcome {
+            range: Some((lo, pos, false, inclusive)),
+            anchor: Some(lo),
+            cursor: pos,
+        }
     }
 
     fn quote_text_obj(&self, cur: Pos, quote: char, around: bool) -> Option<(Pos, Pos, bool)> {
@@ -2236,8 +2330,200 @@ impl Editor {
         }
     }
 
-    fn word_forward_pos(&self, start: Pos, count: usize, big: bool, eol: bool) -> Pos {
-        let mut pos = start;
+    fn inc_raw(&self, pos: &mut Pos) -> i32 {
+        let len = self.line_len_at(pos.row);
+        if pos.col < len {
+            pos.col += 1;
+            if pos.col == len { 2 } else { 0 }
+        } else if pos.row + 1 < self.buffer.line_count() {
+            pos.row += 1;
+            pos.col = 0;
+            1
+        } else {
+            -1
+        }
+    }
+
+    fn dec_raw(&self, pos: &mut Pos) -> i32 {
+        if pos.col > 0 {
+            pos.col -= 1;
+            0
+        } else if pos.row > 0 {
+            pos.row -= 1;
+            pos.col = self.line_len_at(pos.row);
+            1
+        } else {
+            -1
+        }
+    }
+
+    fn incl_raw(&self, pos: &mut Pos) -> i32 {
+        let mut r = self.inc_raw(pos);
+        if r >= 1 && pos.col != 0 {
+            r = self.inc_raw(pos);
+        }
+        r
+    }
+
+    fn decl_raw(&self, pos: &mut Pos) -> i32 {
+        let mut r = self.dec_raw(pos);
+        if r == 1 && pos.col != 0 {
+            r = self.dec_raw(pos);
+        }
+        r
+    }
+
+    fn oneleft_raw(&self, pos: &mut Pos) -> bool {
+        if pos.col == 0 {
+            return false;
+        }
+        pos.col -= 1;
+        true
+    }
+
+    fn fwd_word_raw(&self, pos: &mut Pos, count: usize, big: bool, eol: bool) -> bool {
+        for k in 0..count {
+            let remaining = count - k - 1;
+            let sclass = self.char_class(*pos, big);
+            let last_line = pos.row + 1 >= self.buffer.line_count();
+            let i = self.inc_raw(pos);
+            if i == -1 || (i >= 1 && last_line) {
+                return false;
+            }
+            if i >= 1 && eol && remaining == 0 {
+                return true;
+            }
+            if sclass != 0 {
+                while self.char_class(*pos, big) == sclass {
+                    let i = self.inc_raw(pos);
+                    if i == -1 || (i >= 1 && eol && remaining == 0) {
+                        return true;
+                    }
+                }
+            }
+            while self.char_class(*pos, big) == 0 {
+                if pos.col == 0 && self.line_len_at(pos.row) == 0 {
+                    break;
+                }
+                let i = self.inc_raw(pos);
+                if i == -1 || (i >= 1 && eol && remaining == 0) {
+                    return true;
+                }
+            }
+        }
+        true
+    }
+
+    fn end_word_raw(&self, pos: &mut Pos, count: usize, big: bool, stop: bool, empty: bool) -> bool {
+        let mut stop = stop;
+        for _ in 0..count {
+            let sclass = self.char_class(*pos, big);
+            if self.inc_raw(pos) == -1 {
+                return false;
+            }
+            if self.char_class(*pos, big) == sclass && sclass != 0 {
+                while self.char_class(*pos, big) == sclass {
+                    if self.inc_raw(pos) == -1 {
+                        return false;
+                    }
+                }
+            } else if !stop || sclass == 0 {
+                let mut finished = false;
+                while self.char_class(*pos, big) == 0 {
+                    if empty && pos.col == 0 && self.line_len_at(pos.row) == 0 {
+                        finished = true;
+                        break;
+                    }
+                    if self.inc_raw(pos) == -1 {
+                        return false;
+                    }
+                }
+                if finished {
+                    stop = false;
+                    continue;
+                }
+                let cls = self.char_class(*pos, big);
+                while self.char_class(*pos, big) == cls {
+                    if self.inc_raw(pos) == -1 {
+                        return false;
+                    }
+                }
+            }
+            self.dec_raw(pos);
+            stop = false;
+        }
+        true
+    }
+
+    fn bck_word_raw(&self, pos: &mut Pos, count: usize, big: bool, stop: bool) -> bool {
+        let mut stop = stop;
+        for _ in 0..count {
+            let sclass = self.char_class(*pos, big);
+            if self.dec_raw(pos) == -1 {
+                return false;
+            }
+            let mut finished = false;
+            if !stop || sclass == self.char_class(*pos, big) || sclass == 0 {
+                while self.char_class(*pos, big) == 0 {
+                    if pos.col == 0 && self.line_len_at(pos.row) == 0 {
+                        finished = true;
+                        break;
+                    }
+                    if self.dec_raw(pos) == -1 {
+                        return true;
+                    }
+                }
+                if !finished {
+                    let cls = self.char_class(*pos, big);
+                    while self.char_class(*pos, big) == cls {
+                        if self.dec_raw(pos) == -1 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if finished {
+                stop = false;
+                continue;
+            }
+            self.inc_raw(pos);
+            stop = false;
+        }
+        true
+    }
+
+    fn bckend_word_raw(&self, pos: &mut Pos, count: usize, big: bool, eol: bool) -> bool {
+        for _ in 0..count {
+            let sclass = self.char_class(*pos, big);
+            let i = self.dec_raw(pos);
+            if i == -1 {
+                return false;
+            }
+            if eol && i == 1 {
+                return true;
+            }
+            if sclass != 0 {
+                while self.char_class(*pos, big) == sclass {
+                    let i = self.dec_raw(pos);
+                    if i == -1 || (eol && i == 1) {
+                        return true;
+                    }
+                }
+            }
+            while self.char_class(*pos, big) == 0 {
+                if pos.col == 0 && self.line_len_at(pos.row) == 0 {
+                    break;
+                }
+                let i = self.dec_raw(pos);
+                if i == -1 || (eol && i == 1) {
+                    return true;
+                }
+            }
+        }
+        true
+    }
+
+    fn word_forward_pos(&self, start: Pos, count: usize, big: bool, eol: bool) -> Pos {        let mut pos = start;
         for k in 0..count {
             let remaining = count - k - 1;
             let sclass = self.char_class(pos, big);
