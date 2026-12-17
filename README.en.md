@@ -7,7 +7,7 @@ English | [中文](README.md)
 ## Features
 
 - **Modal editing** — Normal, Insert, Command, Search, Visual, Visual Line, and Visual Block modes
-- **Vim-style motions** — `h/j/k/l`, `w/b/e`, `ge/gE`, `f/F/t/T`, `;`, `,`, `0`, `$`, `gg`, `G`, `%` (bracket matching)
+- **Vim-style motions** — `h/j/k/l`, `w/b/e`, `W/B/E`, `ge/gE`, `f/F/t/T`, `;`, `,`, `0`, `$`, `gg`, `G`, `%` (bracket matching)
 - **Operators and counts** — `d`, `y`, `c`, `>`, `<`, `g~`, `gu`, `gU`, with counts, motions, and text objects
 - **Text objects** — `iw`/`aw`, `iW`/`aW`, quotes (`"`, `'`, `` ` ``), brackets (`()`, `[]`, `{}`, `<>`), paragraphs (`ip`/`ap`)
 - **Visual mode** — characterwise, linewise, and blockwise selection with delete, yank, change, put, block insert, indent (`>`/`<`), and case conversion (`~`/`U`/`u`)
