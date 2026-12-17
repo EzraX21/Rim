@@ -12,6 +12,7 @@ English | [中文](README.md)
 - **Text objects** — `iw`/`aw`, `iW`/`aW` (with counts such as `2iw`, `2aw`), quotes (`"`, `'`, `` ` ``), brackets (`()`, `[]`, `{}`, `<>`), paragraphs (`ip`/`ap`)
 - **Visual mode** — characterwise, linewise, and blockwise selection with counted motions, text objects (including line/block modes and extending an existing selection), delete, yank, change, put, block insert, indent (`>`/`<`), and case conversion (`~`/`U`/`u`)
 - **Registers** — unnamed and named registers (`"a`–`"z`), with uppercase append
+- **Marks** — `m{a-z}` / `m{A-Z}` set marks, `'{mark}` jumps to the first non-blank of the mark line, backtick + `{mark}` jumps to the exact position, and `''` returns to the previous jump position; works with operators and Visual modes
 - **Macros** — record and replay with `q{reg}`, `@{reg}`, `@@`
 - **Dot-repeat** — repeat the last change with `.`, including visual-mode changes
 - **Undo/redo** — snapshot-based history with cursor restoration
@@ -137,4 +138,4 @@ cargo test
 
 ## Status
 
-Rim is under active development. The core editing model is in place; features such as marks, a persistent undo tree, macro persistence, multi-line regex search, and additional Vim commands are still being added.
+Rim is under active development. The core editing model is in place; features such as a persistent undo tree, macro persistence, multi-line regex search, and additional Vim commands are still being added.

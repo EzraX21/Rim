@@ -99,6 +99,7 @@ enum Recorded {
         count: usize,
         keys: Vec<Key>,
     },
+    OpMark,
     Action {
         key: Key,
         count: usize,
@@ -111,6 +112,14 @@ struct FindReq {
     count: usize,
     op: Option<Operator>,
     start: Pos,
+}
+
+struct MarkOpReq {
+    op: Operator,
+    linewise: bool,
+    count: usize,
+    start: Pos,
+    old_col: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,6 +160,7 @@ pub struct Editor {
     insert_entry: Option<Key>,
     pending_change_key: Option<(Key, usize)>,
     pending_change_find: Option<(char, char, usize)>,
+    pending_change_mark: bool,
     pending_text_obj: Option<(char, bool, usize)>,
     block_insert_rows: Option<(usize, usize, usize, usize)>,
     last_search: String,
@@ -171,6 +181,9 @@ pub struct Editor {
     text_obj_req: Option<TextObjReq>,
     visual_text_obj_req: Option<(bool, usize, usize, usize)>,
     op_g_pending: Option<(Operator, usize, usize, usize)>,
+    mark_op_req: Option<MarkOpReq>,
+    marks: std::collections::HashMap<char, Pos>,
+    last_jump: Option<Pos>,
 }
 
 struct TextObjReq {
@@ -189,6 +202,8 @@ struct Pending {
     op_count: Option<usize>,
     op_suffix: Option<usize>,
     op_count_digits: bool,
+    mark_set: bool,
+    mark_jump: Option<bool>,
     r: bool,
     r_count: Option<usize>,
     reg: bool,
@@ -226,6 +241,7 @@ impl Editor {
             insert_entry: None,
             pending_change_key: None,
             pending_change_find: None,
+            pending_change_mark: false,
             pending_text_obj: None,
             block_insert_rows: None,
             autoindent: false,
@@ -247,6 +263,9 @@ impl Editor {
             text_obj_req: None,
             visual_text_obj_req: None,
             op_g_pending: None,
+            mark_op_req: None,
+            marks: std::collections::HashMap::new(),
+            last_jump: None,
         };
         editor.cursor_col = editor.first_non_blank();
         editor.curswant = editor.cursor_vcol();
@@ -317,6 +336,35 @@ impl Editor {
                 if let Key::Char(obj) = key {
                     self.execute_text_obj(req, obj);
                 }
+            }
+            self.finish_key(before, key);
+            return;
+        }
+        if let Some(req) = self.mark_op_req.take() {
+            if let Key::Char(ch) = key {
+                self.execute_mark_op(req, ch);
+            }
+            self.finish_key(before, key);
+            return;
+        }
+        if let Some(linewise) = self.pending.mark_jump.take() {
+            if let Key::Char(ch) = key {
+                self.jump_to_mark(ch, linewise);
+            }
+            self.finish_key(before, key);
+            return;
+        }
+        if std::mem::take(&mut self.pending.mark_set) {
+            if let Key::Char(ch) = key
+                && ch.is_ascii_alphabetic()
+            {
+                self.marks.insert(
+                    ch,
+                    Pos {
+                        row: self.cursor_row,
+                        col: self.cursor_col,
+                    },
+                );
             }
             self.finish_key(before, key);
             return;
@@ -434,6 +482,9 @@ impl Editor {
             Key::Char('~') => self.visual_block_operator(Operator::ToggleCase),
             Key::Char('U') => self.visual_block_operator(Operator::Upper),
             Key::Char('u') => self.visual_block_operator(Operator::Lower),
+            Key::Char('\'') | Key::Char('`') => {
+                self.pending.mark_jump = Some(key == Key::Char('\''));
+            }
             Key::Char('p') | Key::Char('P') => self.visual_block_put(),
             Key::Char('I') => self.visual_block_insert(true),
             Key::Char('A') => self.visual_block_insert(false),
@@ -703,6 +754,9 @@ impl Editor {
             Key::Char('~') => self.visual_line_operator(Operator::ToggleCase),
             Key::Char('U') => self.visual_line_operator(Operator::Upper),
             Key::Char('u') => self.visual_line_operator(Operator::Lower),
+            Key::Char('\'') | Key::Char('`') => {
+                self.pending.mark_jump = Some(key == Key::Char('\''));
+            }
             Key::Char('i') | Key::Char('a') => {
                 let around = key == Key::Char('a');
                 self.visual_text_obj_req = Some((around, self.cursor_row, self.cursor_col, count));
@@ -782,6 +836,9 @@ impl Editor {
             Key::Char('~') => self.visual_operator(Operator::ToggleCase),
             Key::Char('U') => self.visual_operator(Operator::Upper),
             Key::Char('u') => self.visual_operator(Operator::Lower),
+            Key::Char('\'') | Key::Char('`') => {
+                self.pending.mark_jump = Some(key == Key::Char('\''));
+            }
             Key::Char('i') | Key::Char('a') => {
                 let around = key == Key::Char('a');
                 self.visual_text_obj_req = Some((around, self.cursor_row, self.cursor_col, count));
@@ -1050,6 +1107,16 @@ impl Editor {
 
         if let Some(op) = self.pending.op {
             self.handle_operator_key(op, key, count);
+            return;
+        }
+
+        if matches!(key, Key::Char('\'') | Key::Char('`')) {
+            self.pending.mark_jump = Some(key == Key::Char('\''));
+            return;
+        }
+
+        if key == Key::Char('m') {
+            self.pending.mark_set = true;
             return;
         }
 
@@ -1382,6 +1449,17 @@ impl Editor {
             col: self.cursor_col,
         };
 
+        if matches!(key, Key::Char('\'') | Key::Char('`')) {
+            self.mark_op_req = Some(MarkOpReq {
+                op,
+                linewise: key == Key::Char('\''),
+                count: effective,
+                start,
+                old_col,
+            });
+            return;
+        }
+
         if let Key::Char('S') = key {
             let last = self.buffer.line_count().saturating_sub(1);
             if effective > 1 && start.row >= last {
@@ -1554,6 +1632,88 @@ impl Editor {
                     }
                     Operator::Yank => {}
                 }
+            }
+        }
+    }
+
+    fn resolve_mark(&self, ch: char) -> Option<Pos> {
+        if ch.is_ascii_alphabetic() {
+            self.marks.get(&ch).copied()
+        } else if matches!(ch, '\'' | '`') {
+            self.last_jump
+        } else {
+            None
+        }
+    }
+
+    fn jump_to_mark(&mut self, ch: char, linewise: bool) {
+        let Some(target) = self.resolve_mark(ch) else {
+            self.beep = true;
+            return;
+        };
+        let last = self.buffer.line_count().saturating_sub(1);
+        let row = target.row.min(last);
+        let col = if linewise {
+            self.first_non_blank_at(row)
+        } else {
+            target.col.min(self.line_len_at(row).saturating_sub(1))
+        };
+        let current = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        let dest = Pos { row, col };
+        if dest != current {
+            self.last_jump = Some(current);
+        }
+        self.cursor_row = row;
+        self.cursor_col = col;
+        self.clamp_cursor_col();
+        self.set_curswant = true;
+    }
+
+    fn execute_mark_op(&mut self, req: MarkOpReq, ch: char) {
+        let Some(target) = self.resolve_mark(ch) else {
+            self.beep = true;
+            return;
+        };
+        let last = self.buffer.line_count().saturating_sub(1);
+        let row = target.row.min(last);
+        if req.linewise {
+            let dest = Pos {
+                row,
+                col: self.first_non_blank_at(row),
+            };
+            let from = req.start.row.min(row);
+            let to = req.start.row.max(row);
+            let lines = to - from + 1;
+            if req.op == Operator::Yank {
+                let start = req.start.min(dest);
+                self.cursor_row = start.row;
+                self.cursor_col = start.col;
+                self.clamp_cursor_col();
+            }
+            self.apply_linewise(req.op, from, lines, req.old_col);
+        } else {
+            let col = target.col.min(self.line_len_at(row).saturating_sub(1));
+            let end = Pos { row, col };
+            self.apply_operator_range(
+                req.op,
+                Key::Char('`'),
+                req.count,
+                req.start,
+                end,
+                false,
+            );
+        }
+        match req.op {
+            Operator::Yank => {}
+            Operator::Change => {
+                self.pending_change_key = None;
+                self.pending_change_mark = true;
+            }
+            _ => {
+                self.last_change = Some(Recorded::OpMark);
             }
         }
     }
@@ -2184,6 +2344,13 @@ impl Editor {
             }
         }
         if found {
+            let current = Pos {
+                row: self.cursor_row,
+                col: self.cursor_col,
+            };
+            if cur != current {
+                self.last_jump = Some(current);
+            }
             self.cursor_row = cur.row;
             self.cursor_col = cur.col;
             self.set_curswant = true;
@@ -2261,7 +2428,7 @@ impl Editor {
         let line = self.buffer.line(pos.row);
         line.chars()
             .position(|ch| !ch.is_whitespace())
-            .map(|first| pos.col < first)
+            .map(|first| pos.col <= first)
             .unwrap_or(true)
     }
 
@@ -3052,7 +3219,9 @@ impl Editor {
                 keys.push(Key::Esc);
                 self.last_change = Some(Recorded::VisualKeys { keys });
             } else if let Some(keys) = self.insert_keys.take() {
-                if !keys.is_empty() {
+                if self.pending_change_mark {
+                    self.last_change = Some(Recorded::OpMark);
+                } else if !keys.is_empty() {
                     self.last_change = if let Some((kind, target, count)) = self.pending_change_find.take() {
                         Some(Recorded::ChangeFind { kind, target, count, keys })
                     } else if let Some((obj, around, count)) = self.pending_text_obj.take() {
@@ -3076,6 +3245,7 @@ impl Editor {
             }
             self.pending_change_key = None;
             self.pending_change_find = None;
+            self.pending_change_mark = false;
             self.pending_text_obj = None;
             return;
         }
@@ -3297,7 +3467,11 @@ impl Editor {
     }
 
     fn first_non_blank(&self) -> usize {
-        let chars: Vec<char> = self.buffer.line(self.cursor_row).chars().collect();
+        self.first_non_blank_at(self.cursor_row)
+    }
+
+    fn first_non_blank_at(&self, row: usize) -> usize {
+        let chars: Vec<char> = self.buffer.line(row).chars().collect();
         let mut col = 0usize;
         while col < chars.len() && chars[col].is_whitespace() && col + 1 < chars.len() {
             col += 1;
@@ -3443,8 +3617,14 @@ impl Editor {
     }
 
     fn delete_forward_n(&mut self, count: usize) {
+        if self.cursor_col >= self.line_len() {
+            return;
+        }
         self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
         for _ in 0..count {
+            if self.cursor_col >= self.line_len() {
+                break;
+            }
             self.delete_forward();
         }
         self.set_curswant = true;
@@ -3587,6 +3767,7 @@ impl Editor {
                     }
                 }
             }
+            Recorded::OpMark => {}
         }
     }
 
@@ -3745,6 +3926,14 @@ impl Editor {
             };
             if let Some(byte_idx) = found {
                 let char_col = line[..byte_idx].chars().count();
+                let current = Pos {
+                    row: self.cursor_row,
+                    col: self.cursor_col,
+                };
+                let dest = Pos { row, col: char_col };
+                if dest != current {
+                    self.last_jump = Some(current);
+                }
                 self.cursor_row = row;
                 self.cursor_col = char_col;
                 return;
@@ -3932,9 +4121,18 @@ impl Editor {
     fn goto_line(&mut self, row: usize) {
         let last = self.buffer.line_count().saturating_sub(1);
         let row = row.min(last);
-        self.cursor_row = row;
         let one_more = self.one_more();
-        self.cursor_col = self.coladvance_on_row(row, self.curswant, one_more);
+        let col = self.coladvance_on_row(row, self.curswant, one_more);
+        let current = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        let dest = Pos { row, col };
+        if dest != current {
+            self.last_jump = Some(current);
+        }
+        self.cursor_row = row;
+        self.cursor_col = col;
     }
 
     fn page_move(&mut self, dir: isize) {
