@@ -8,12 +8,12 @@ English | [中文](README.md)
 
 - **Modal editing** — Normal, Insert, Command, Search, Visual, Visual Line, and Visual Block modes
 - **Vim-style motions** — `h/j/k/l`, `w/b/e`, `ge/gE`, `f/F/t/T`, `;`, `,`, `0`, `$`, `gg`, `G`, `%` (bracket matching)
-- **Operators and counts** — `d`, `y`, `c`, `g~`, `gu`, `gU`, with counts, motions, and text objects
+- **Operators and counts** — `d`, `y`, `c`, `>`, `<`, `g~`, `gu`, `gU`, with counts, motions, and text objects
 - **Text objects** — `iw`/`aw`, `iW`/`aW`, quotes (`"`, `'`, `` ` ``), brackets (`()`, `[]`, `{}`, `<>`), paragraphs (`ip`/`ap`)
-- **Visual mode** — characterwise, linewise, and blockwise selection with delete, yank, change, put, and block insert
+- **Visual mode** — characterwise, linewise, and blockwise selection with delete, yank, change, put, block insert, indent (`>`/`<`), and case conversion (`~`/`U`/`u`)
 - **Registers** — unnamed and named registers (`"a`–`"z`), with uppercase append
 - **Macros** — record and replay with `q{reg}`, `@{reg}`, `@@`
-- **Dot-repeat** — repeat the last change with `.`
+- **Dot-repeat** — repeat the last change with `.`, including visual-mode changes
 - **Undo/redo** — snapshot-based history with cursor restoration
 - **Search** — regex search (`/`, `?`), `n`/`N`, match highlighting, `:noh`
 - **Editing commands** — `x`, `r`, `~`, `J`, `gJ`, `p`/`P`
@@ -44,6 +44,7 @@ Key bindings follow Vim. Some notable commands:
 | `v`, `V`, `<C-v>` | Visual, Visual Line, Visual Block mode |
 | `d`, `y`, `c` | Delete, yank, change operators |
 | `g~`, `gu`, `gU` | Toggle, lower, upper case operators |
+| `>`, `<` | Indent, dedent (with counts and in visual mode) |
 | `f`/`F`/`t`/`T` | Find character in line |
 | `%` | Jump to matching bracket |
 | `"` | Select register |
