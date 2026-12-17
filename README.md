@@ -20,6 +20,38 @@ Rim 是一个用 Rust 重写的跨平台模态文本编辑器，目标是成为 
 - **嵌入式 Lua 插件** — 通过 `vim` API 定义自定义命令和事件钩子
 - **UTF-8 与显示宽度感知** — 使用 `ropey` 存储缓冲区，使用 `unicode-width` 渲染
 
+## 一键安装
+
+Linux / macOS 可使用下面的命令自动下载源码、编译并把 `rim` 安装到 `~/.local/bin`（若未安装 Rust，脚本会通过 rustup 自动安装）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/EzraX21/Rim/main/install.sh | sh
+```
+
+脚本会执行以下步骤：
+
+1. 将源码克隆或更新到 `~/.local/share/rim`
+2. 使用 `cargo build --release` 编译
+3. 将可执行文件复制到 `~/.local/bin/rim`
+4. 若 `~/.local/bin` 不在 `PATH` 中，则自动写入 `~/.bashrc`、`~/.zshrc` 或 `~/.profile`
+
+重新打开终端，或执行 `export PATH="$HOME/.local/bin:$PATH"` 后即可运行 `rim`。
+
+也可以通过环境变量自定义路径：
+
+```sh
+RIM_SRC_DIR=~/src/rim RIM_BIN_DIR=~/bin sh -c "$(curl -fsSL https://raw.githubusercontent.com/EzraX21/Rim/main/install.sh)"
+```
+
+Windows 用户可在 PowerShell 中手动编译：
+
+```powershell
+git clone https://github.com/EzraX21/Rim.git "$env:LOCALAPPDATA\Rim"
+cargo build --release --manifest-path "$env:LOCALAPPDATA\Rim\Cargo.toml"
+```
+
+然后将 `target\release\rim.exe` 加入 `PATH`。
+
 ## 构建
 
 需要较新的 Rust 工具链（edition 2024）。

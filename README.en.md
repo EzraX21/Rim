@@ -20,6 +20,38 @@ English | [中文](README.md)
 - **Embedded Lua plugins** — define custom commands and hook editor events via a `vim` Lua API
 - **UTF-8 and display-width aware** — uses `ropey` for the buffer and `unicode-width` for rendering
 
+## One-line install
+
+On Linux / macOS, this command downloads the source, builds it, and installs `rim` into `~/.local/bin` (if Rust is missing, the script installs it via rustup):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/EzraX21/Rim/main/install.sh | sh
+```
+
+The script:
+
+1. clones or updates the source in `~/.local/share/rim`
+2. builds with `cargo build --release`
+3. installs the binary to `~/.local/bin/rim`
+4. adds `~/.local/bin` to `PATH` in `~/.bashrc`, `~/.zshrc`, or `~/.profile` when needed
+
+Restart your shell or run `export PATH="$HOME/.local/bin:$PATH"`, then run `rim`.
+
+Custom paths can be set with environment variables:
+
+```sh
+RIM_SRC_DIR=~/src/rim RIM_BIN_DIR=~/bin sh -c "$(curl -fsSL https://raw.githubusercontent.com/EzraX21/Rim/main/install.sh)"
+```
+
+On Windows, clone and build manually in PowerShell:
+
+```powershell
+git clone https://github.com/EzraX21/Rim.git "$env:LOCALAPPDATA\Rim"
+cargo build --release --manifest-path "$env:LOCALAPPDATA\Rim\Cargo.toml"
+```
+
+Then add `target\release\rim.exe` to your `PATH`.
+
 ## Build
 
 Requires a recent Rust toolchain (edition 2024).
