@@ -163,7 +163,7 @@ pub struct Editor {
     find_req: Option<FindReq>,
     last_find: Option<(char, char)>,
     text_obj_req: Option<TextObjReq>,
-    visual_text_obj_req: Option<(bool, usize, usize)>,
+    visual_text_obj_req: Option<(bool, usize, usize, usize)>,
     op_g_pending: Option<(Operator, usize, usize, usize)>,
 }
 
@@ -314,9 +314,9 @@ impl Editor {
             self.finish_key(before, key);
             return;
         }
-        if let Some((around, srow, scol)) = self.visual_text_obj_req.take() {
+        if let Some((around, srow, scol, count)) = self.visual_text_obj_req.take() {
             if let Key::Char(obj) = key {
-                if let Some((lo, hi, _)) = self.text_obj_range(Pos { row: srow, col: scol }, obj, around, 1) {
+                if let Some((lo, hi, _)) = self.text_obj_range(Pos { row: srow, col: scol }, obj, around, count) {
                     self.visual_anchor = Some(lo);
                     self.cursor_row = hi.row;
                     self.cursor_col = hi.col;
@@ -389,27 +389,21 @@ impl Editor {
     }
 
     fn handle_visual_block(&mut self, key: Key) {
+        if self.visual_count_digit(key) {
+            return;
+        }
+        let raw_count = self.pending.count.take();
+        let count = raw_count.unwrap_or(1);
+        let pending_g = std::mem::take(&mut self.pending.g);
+        if self.visual_motion_key(key, count, raw_count, pending_g) {
+            return;
+        }
         match key {
             Key::Esc | Key::Ctrl('v') => {
                 self.mode = Mode::Normal;
                 self.visual_anchor = None;
             }
             Key::Ctrl('q') => self.should_quit = true,
-            Key::Char('h') | Key::Left => self.move_left_visual(),
-            Key::Char('j') | Key::Down => self.move_down(),
-            Key::Char('k') | Key::Up => self.move_up(),
-            Key::Char('l') | Key::Right | Key::Char(' ') => self.move_right_visual(),
-            Key::Char('0') | Key::Home => {
-                self.cursor_col = 0;
-                self.set_curswant = true;
-            }
-            Key::Char('^') => {
-                self.cursor_col = self.first_non_blank();
-                self.set_curswant = true;
-            }
-            Key::Char('$') | Key::End => self.dollar_motion(1),
-            Key::Char('G') => self.goto_line(usize::MAX),
-            Key::Char('g') => self.goto_line(0),
             Key::Char('d') | Key::Char('x') => self.visual_block_operator(Operator::Delete),
             Key::Char('y') => self.visual_block_operator(Operator::Yank),
             Key::Char('c') => self.visual_block_operator(Operator::Change),
@@ -602,7 +596,7 @@ impl Editor {
                     let lo = bd.textcol.min(chars.len());
                     let hi = (bd.textcol + bd.textlen).min(chars.len());
                     if hi > lo {
-                        self.case_change_range(op, Pos { row, col: lo }, Pos { row, col: hi - 1 });
+                        self.case_change_range(op, Pos { row, col: lo }, Pos { row, col: hi - 1 }, true);
                     }
                 }
                 self.cursor_row = top;
@@ -660,27 +654,21 @@ impl Editor {
     }
 
     fn handle_visual_line(&mut self, key: Key) {
+        if self.visual_count_digit(key) {
+            return;
+        }
+        let raw_count = self.pending.count.take();
+        let count = raw_count.unwrap_or(1);
+        let pending_g = std::mem::take(&mut self.pending.g);
+        if self.visual_motion_key(key, count, raw_count, pending_g) {
+            return;
+        }
         match key {
             Key::Esc | Key::Char('V') => {
                 self.mode = Mode::Normal;
                 self.visual_anchor = None;
             }
             Key::Ctrl('q') => self.should_quit = true,
-            Key::Char('h') | Key::Left => self.move_left_visual(),
-            Key::Char('j') | Key::Down => self.move_down(),
-            Key::Char('k') | Key::Up => self.move_up(),
-            Key::Char('l') | Key::Right | Key::Char(' ') => self.move_right_visual(),
-            Key::Char('0') | Key::Home => {
-                self.cursor_col = 0;
-                self.set_curswant = true;
-            }
-            Key::Char('^') => {
-                self.cursor_col = self.first_non_blank();
-                self.set_curswant = true;
-            }
-            Key::Char('$') | Key::End => self.dollar_motion(1),
-            Key::Char('G') => self.goto_line(usize::MAX),
-            Key::Char('g') => self.goto_line(0),
             Key::Char('d') | Key::Char('x') => self.visual_line_operator(Operator::Delete),
             Key::Char('y') => self.visual_line_operator(Operator::Yank),
             Key::Char('c') => self.visual_line_operator(Operator::Change),
@@ -741,43 +729,21 @@ impl Editor {
     }
 
     fn handle_visual(&mut self, key: Key) {
+        if self.visual_count_digit(key) {
+            return;
+        }
+        let raw_count = self.pending.count.take();
+        let count = raw_count.unwrap_or(1);
+        let pending_g = std::mem::take(&mut self.pending.g);
+        if self.visual_motion_key(key, count, raw_count, pending_g) {
+            return;
+        }
         match key {
             Key::Esc | Key::Char('v') => {
                 self.mode = Mode::Normal;
                 self.visual_anchor = None;
             }
             Key::Ctrl('q') => self.should_quit = true,
-            Key::Char('h') | Key::Left => self.move_left_visual(),
-            Key::Char('j') | Key::Down => self.move_down(),
-            Key::Char('k') | Key::Up => self.move_up(),
-            Key::Char('l') | Key::Right | Key::Char(' ') => self.move_right_visual(),
-            Key::Char('w') => self.move_word_forward_n(1, false),
-            Key::Char('W') => self.move_word_forward_n(1, true),
-            Key::Char('b') => self.move_word_backward_n(1, false),
-            Key::Char('B') => self.move_word_backward_n(1, true),
-            Key::Char('e') => self.move_word_end_n(1, false),
-            Key::Char('E') => self.move_word_end_n(1, true),
-            Key::Char('f') | Key::Char('F') | Key::Char('t') | Key::Char('T') => {
-                if let Key::Char(kind) = key {
-                    self.find_req = Some(FindReq {
-                        kind,
-                        count: 1,
-                        op: None,
-                        start: Pos { row: self.cursor_row, col: self.cursor_col },
-                    });
-                }
-            }
-            Key::Char('0') | Key::Home => {
-                self.cursor_col = 0;
-                self.set_curswant = true;
-            }
-            Key::Char('^') => {
-                self.cursor_col = self.first_non_blank();
-                self.set_curswant = true;
-            }
-            Key::Char('$') | Key::End => self.dollar_motion(1),
-            Key::Char('G') => self.goto_line(usize::MAX),
-            Key::Char('g') => self.goto_line(0),
             Key::Char('d') | Key::Char('x') => self.visual_operator(Operator::Delete),
             Key::Char('y') => self.visual_operator(Operator::Yank),
             Key::Char('c') => self.visual_operator(Operator::Change),
@@ -788,7 +754,7 @@ impl Editor {
             Key::Char('u') => self.visual_operator(Operator::Lower),
             Key::Char('i') | Key::Char('a') => {
                 let around = key == Key::Char('a');
-                self.visual_text_obj_req = Some((around, self.cursor_row, self.cursor_col));
+                self.visual_text_obj_req = Some((around, self.cursor_row, self.cursor_col, count));
             }
             Key::Char('o') => {
                 if let Some(anchor) = self.visual_anchor {
@@ -804,6 +770,94 @@ impl Editor {
         }
     }
 
+    fn visual_count_digit(&mut self, key: Key) -> bool {
+        if let Key::Char(ch) = key
+            && ch.is_ascii_digit()
+            && (self.pending.count.is_some() || (ch != '0' && !self.pending.g))
+        {
+            let digit = ch.to_digit(10).unwrap() as usize;
+            let current = self.pending.count.unwrap_or(0);
+            self.pending.count = Some(current * 10 + digit);
+            return true;
+        }
+        false
+    }
+
+    fn visual_motion_key(
+        &mut self,
+        key: Key,
+        count: usize,
+        raw_count: Option<usize>,
+        pending_g: bool,
+    ) -> bool {
+        match key {
+            Key::Char('h') | Key::Left => {
+                for _ in 0..count {
+                    self.move_left_visual();
+                }
+            }
+            Key::Char('j') | Key::Down => {
+                for _ in 0..count {
+                    self.move_down();
+                }
+            }
+            Key::Char('k') | Key::Up => {
+                for _ in 0..count {
+                    self.move_up();
+                }
+            }
+            Key::Char('l') | Key::Right | Key::Char(' ') => {
+                for _ in 0..count {
+                    self.move_right_visual();
+                }
+            }
+            Key::Char('w') => self.move_word_forward_n(count, false),
+            Key::Char('W') => self.move_word_forward_n(count, true),
+            Key::Char('b') => self.move_word_backward_n(count, false),
+            Key::Char('B') => self.move_word_backward_n(count, true),
+            Key::Char('e') => self.move_word_end_n(count, false),
+            Key::Char('E') => self.move_word_end_n(count, true),
+            Key::Char('f') | Key::Char('F') | Key::Char('t') | Key::Char('T') => {
+                let Key::Char(kind) = key else {
+                    return true;
+                };
+                self.find_req = Some(FindReq {
+                    kind,
+                    count,
+                    op: None,
+                    start: Pos { row: self.cursor_row, col: self.cursor_col },
+                });
+            }
+            Key::Char('0') | Key::Home => {
+                self.cursor_col = 0;
+                self.set_curswant = true;
+            }
+            Key::Char('^') => {
+                self.cursor_col = self.first_non_blank();
+                self.set_curswant = true;
+            }
+            Key::Char('$') | Key::End => self.dollar_motion(count),
+            Key::Char('G') => {
+                let row = match raw_count {
+                    Some(n) => n.saturating_sub(1),
+                    None => usize::MAX,
+                };
+                self.goto_line(row);
+            }
+            Key::Char('g') => {
+                if pending_g {
+                    let row = raw_count.map(|n| n.saturating_sub(1)).unwrap_or(0);
+                    self.goto_line(row);
+                } else {
+                    self.pending.g = true;
+                    self.pending.count = raw_count;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn visual_operator(&mut self, op: Operator) {
         let Some(anchor) = self.visual_anchor.take() else {
             self.mode = Mode::Normal;
@@ -816,12 +870,22 @@ impl Editor {
         self.mode = Mode::Normal;
         let target = self.curswant;
         self.record_visual_capture(op);
+        let (from, to) = order(anchor, cursor);
+        let to_len = self.line_len_at(to.row);
+        let (eff_to, inclusive) = if to.col >= to_len {
+            if to.row + 1 < self.buffer.line_count() {
+                (Pos { row: to.row + 1, col: 0 }, false)
+            } else {
+                (Pos { row: to.row, col: to_len }, false)
+            }
+        } else {
+            (to, true)
+        };
         if op == Operator::Yank {
-            let (from, _) = order(anchor, cursor);
             self.cursor_row = from.row;
             self.cursor_col = from.col;
         }
-        self.apply_charwise(op, anchor, cursor, target);
+        self.apply_charwise(op, from, eff_to, target, inclusive);
     }
 
     fn record_visual_capture(&mut self, op: Operator) {
@@ -1323,7 +1387,7 @@ impl Editor {
             }
             let from = Pos { row: start.row, col: start.col - removed };
             let to = Pos { row: start.row, col: start.col - 1 };
-            self.apply_charwise(op, from, to, old_col);
+            self.apply_charwise(op, from, to, old_col, true);
             self.record_op(op, key, effective);
             return;
         }
@@ -1642,7 +1706,7 @@ impl Editor {
                 return;
             }
         }
-        self.apply_charwise(op, lo, hi, old_col);
+        self.apply_charwise(op, lo, hi, old_col, true);
         self.record_op(op, key, count);
     }
 
@@ -1676,7 +1740,7 @@ impl Editor {
             self.record_text_obj(req, obj);
             return;
         }
-        self.apply_charwise(req.op, lo, hi, target);
+        self.apply_charwise(req.op, lo, hi, target, true);
         self.record_text_obj(req, obj);
     }
 
@@ -2417,7 +2481,7 @@ impl Editor {
             while row < last {
                 let len = self.line_len_at(row);
                 if len > 0 {
-                    self.case_change_range(op, Pos { row, col: 0 }, Pos { row, col: len - 1 });
+                    self.case_change_range(op, Pos { row, col: 0 }, Pos { row, col: len - 1 }, true);
                 }
                 row += 1;
             }
@@ -2492,25 +2556,35 @@ impl Editor {
         }
     }
 
-    fn apply_charwise(&mut self, op: Operator, start: Pos, end: Pos, target_vcol: usize) {
+    fn apply_charwise(
+        &mut self,
+        op: Operator,
+        start: Pos,
+        end: Pos,
+        target_vcol: usize,
+        inclusive_end: bool,
+    ) {
         self.set_curswant = true;
+        let (from, to) = order(start, end);
         if matches!(op, Operator::Indent | Operator::Dedent) {
-            let (from, to) = order(start, end);
-            self.apply_linewise(op, from.row, to.row - from.row + 1, target_vcol);
+            let line_count = if !inclusive_end && to.col == 0 && to.row > from.row {
+                to.row - from.row
+            } else {
+                to.row - from.row + 1
+            };
+            self.apply_linewise(op, from.row, line_count, target_vcol);
             return;
         }
         if matches!(op, Operator::ToggleCase | Operator::Upper | Operator::Lower) {
-            let (from, to) = order(start, end);
             self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
-            self.case_change_range(op, from, to);
+            self.case_change_range(op, from, to, inclusive_end);
             self.cursor_row = from.row;
             self.cursor_col = from.col;
             self.clamp_cursor_col();
             self.history.seal();
             return;
         }
-        let (from, to) = order(start, end);
-        let text = self.range_text(from, to);
+        let text = self.range_text(from, to, inclusive_end);
         if text.is_empty() {
             match op {
                 Operator::Yank => {
@@ -2538,7 +2612,7 @@ impl Editor {
             Operator::Delete => {
                 self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
                 self.store_register(Register::Charwise(text));
-                self.delete_range(from, to);
+                self.delete_range(from, to, inclusive_end);
                 self.cursor_row = from.row;
                 self.cursor_col = from.col;
                 self.clamp_cursor_col();
@@ -2547,7 +2621,7 @@ impl Editor {
             Operator::Change => {
                 self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
                 self.store_register(Register::Charwise(text));
-                self.delete_range(from, to);
+                self.delete_range(from, to, inclusive_end);
                 self.cursor_row = from.row;
                 self.cursor_col = from.col;
                 self.mode = Mode::Insert;
@@ -2559,10 +2633,17 @@ impl Editor {
         }
     }
 
-    fn range_text(&self, from: Pos, to: Pos) -> String {
+    fn range_text(&self, from: Pos, to: Pos, inclusive: bool) -> String {
+        if from == to && !inclusive {
+            return String::new();
+        }
         if from.row == to.row {
             let chars: Vec<char> = self.buffer.line(from.row).chars().collect();
-            let hi = (to.col + 1).min(chars.len());
+            let hi = if inclusive {
+                (to.col + 1).min(chars.len())
+            } else {
+                to.col.min(chars.len())
+            };
             if from.col >= hi {
                 return String::new();
             }
@@ -2578,14 +2659,21 @@ impl Editor {
         }
         out.push('\n');
         let last: Vec<char> = self.buffer.line(to.row).chars().collect();
-        let hi = (to.col + 1).min(last.len());
+        let hi = if inclusive {
+            (to.col + 1).min(last.len())
+        } else {
+            to.col.min(last.len())
+        };
         out.extend(&last[..hi]);
         out
     }
 
-    fn delete_range(&mut self, from: Pos, to: Pos) {
+    fn delete_range(&mut self, from: Pos, to: Pos, inclusive: bool) {
+        if from == to && !inclusive {
+            return;
+        }
         if from.row == to.row {
-            let count = self.range_text(from, to).chars().count();
+            let count = self.range_text(from, to, inclusive).chars().count();
             for _ in 0..count {
                 self.buffer.delete_char_at(from.row, from.col);
             }
@@ -2599,7 +2687,11 @@ impl Editor {
             .take(from.col.min(first_len))
             .collect();
         let last_chars: Vec<char> = self.buffer.line(to.row).chars().collect();
-        let suffix_start = (to.col + 1).min(last_chars.len());
+        let suffix_start = if inclusive {
+            (to.col + 1).min(last_chars.len())
+        } else {
+            to.col.min(last_chars.len())
+        };
         let suffix: String = last_chars[suffix_start..].iter().collect();
         let remove_count = to.row - from.row;
         for _ in 0..remove_count {
@@ -2992,12 +3084,23 @@ impl Editor {
         self.history.seal();
     }
 
-    fn case_change_range(&mut self, op: Operator, from: Pos, to: Pos) {
+    fn case_change_range(&mut self, op: Operator, from: Pos, to: Pos, inclusive: bool) {
+        if from == to && !inclusive {
+            return;
+        }
         let mut row = from.row;
         while row <= to.row && row < self.buffer.line_count() {
             let chars: Vec<char> = self.buffer.line(row).chars().collect();
             let start_col = if row == from.row { from.col.min(chars.len()) } else { 0 };
-            let end_col = if row == to.row { (to.col + 1).min(chars.len()) } else { chars.len() };
+            let end_col = if row == to.row {
+                if inclusive {
+                    (to.col + 1).min(chars.len())
+                } else {
+                    to.col.min(chars.len())
+                }
+            } else {
+                chars.len()
+            };
             let mut new_text = String::new();
             let mut consumed = 0;
             for idx in start_col..end_col {

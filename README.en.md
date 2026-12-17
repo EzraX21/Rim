@@ -10,7 +10,7 @@ English | [中文](README.md)
 - **Vim-style motions** — `h/j/k/l`, `w/b/e`, `W/B/E`, `ge/gE`, `f/F/t/T`, `;`, `,`, `0`, `$`, `gg`, `G`, `%` (bracket matching)
 - **Operators and counts** — `d`, `y`, `c`, `>`, `<`, `g~`, `gu`, `gU`, with counts, motions, and text objects
 - **Text objects** — `iw`/`aw`, `iW`/`aW`, quotes (`"`, `'`, `` ` ``), brackets (`()`, `[]`, `{}`, `<>`), paragraphs (`ip`/`ap`)
-- **Visual mode** — characterwise, linewise, and blockwise selection with delete, yank, change, put, block insert, indent (`>`/`<`), and case conversion (`~`/`U`/`u`)
+- **Visual mode** — characterwise, linewise, and blockwise selection with counted motions, delete, yank, change, put, block insert, indent (`>`/`<`), and case conversion (`~`/`U`/`u`)
 - **Registers** — unnamed and named registers (`"a`–`"z`), with uppercase append
 - **Macros** — record and replay with `q{reg}`, `@{reg}`, `@@`
 - **Dot-repeat** — repeat the last change with `.`, including visual-mode changes
