@@ -10,7 +10,7 @@ English | [中文](README.md)
 - **Vim-style motions** — `h/j/k/l`, `w/b/e`, `W/B/E`, `ge/gE`, `f/F/t/T`, `;`, `,`, `0`, `$`, `gg`, `G`, `%` (bracket matching)
 - **Operators and counts** — `d`, `y`, `c`, `>`, `<`, `g~`, `gu`, `gU`, with counts, motions, and text objects
 - **Text objects** — `iw`/`aw`, `iW`/`aW` (with counts such as `2iw`, `2aw`), quotes (`"`, `'`, `` ` ``), brackets (`()`, `[]`, `{}`, `<>`), paragraphs (`ip`/`ap`)
-- **Visual mode** — characterwise, linewise, and blockwise selection with counted motions, text objects (including line/block modes and extending an existing selection), delete, yank, change, put, block insert, indent (`>`/`<`), and case conversion (`~`/`U`/`u`)
+- **Visual mode** — characterwise, linewise, and blockwise selection with counted motions, text objects (including line/block modes and extending an existing selection), delete, yank, change, put, block insert, indent (`>`/`<`), case conversion (`~`/`U`/`u`, `g~`/`gu`/`gU`), and `D`/`X`/`C`/`S`/`R`/`Y` aliases
 - **Registers** — unnamed and named registers (`"a`–`"z`), with uppercase append
 - **Marks** — `m{a-z}` / `m{A-Z}` set marks, `'{mark}` jumps to the first non-blank of the mark line, backtick + `{mark}` jumps to the exact position, and `''` returns to the previous jump position; works with operators and Visual modes
 - **Jumplist** — `<C-o>` jumps to older positions, `<C-i>` / `<Tab>` jumps to newer positions, with counts (e.g. `2<C-o>`)

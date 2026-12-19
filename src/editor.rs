@@ -130,6 +130,17 @@ pub struct Pos {
     pub col: usize,
 }
 
+#[derive(Clone, Copy)]
+struct BlockInsertState {
+    top: usize,
+    bottom: usize,
+    col: usize,
+    cursor_col: usize,
+    vcol: usize,
+    pad: bool,
+    skip_short: bool,
+}
+
 struct TextObjOutcome {
     range: Option<(Pos, Pos, bool, bool)>,
     anchor: Option<Pos>,
@@ -164,7 +175,7 @@ pub struct Editor {
     pending_change_find: Option<(char, char, usize)>,
     pending_change_mark: bool,
     pending_text_obj: Option<(char, bool, usize)>,
-    block_insert_rows: Option<(usize, usize, usize, usize)>,
+    block_insert_rows: Option<BlockInsertState>,
     last_search: String,
     search_backwards: bool,
     search_re: Option<regex::Regex>,
@@ -485,9 +496,14 @@ impl Editor {
                 self.visual_anchor = None;
             }
             Key::Ctrl('q') => self.should_quit = true,
-            Key::Char('d') | Key::Char('x') => self.visual_block_operator(Operator::Delete),
-            Key::Char('y') => self.visual_block_operator(Operator::Yank),
+            Key::Char('d') | Key::Char('x') | Key::Char('X') => {
+                self.visual_block_operator(Operator::Delete)
+            }
+            Key::Char('y') | Key::Char('Y') => self.visual_block_operator(Operator::Yank),
             Key::Char('c') => self.visual_block_operator(Operator::Change),
+            Key::Char('D') => self.visual_block_tail_operator(false),
+            Key::Char('C') => self.visual_block_tail_operator(true),
+            Key::Char('S') | Key::Char('R') => self.visual_line_operator(Operator::Change),
             Key::Char('>') => self.visual_block_operator(Operator::Indent),
             Key::Char('<') => self.visual_block_operator(Operator::Dedent),
             Key::Char('~') => self.visual_block_operator(Operator::ToggleCase),
@@ -546,13 +562,26 @@ impl Editor {
             self.mode = Mode::Normal;
             return;
         };
+        let Some((_, _, start_vcol, end_vcol)) = self.visual_block_vcols() else {
+            self.mode = Mode::Normal;
+            return;
+        };
         let col = if before { left } else { right + 1 };
+        let vcol = if before { start_vcol } else { end_vcol + 1 };
         self.visual_anchor = None;
         self.mode = Mode::Insert;
         self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         self.cursor_row = top;
         self.cursor_col = col.min(self.line_len());
-        self.block_insert_rows = Some((top, bottom, col, left));
+        self.block_insert_rows = Some(BlockInsertState {
+            top,
+            bottom,
+            col,
+            cursor_col: left,
+            vcol,
+            pad: !before,
+            skip_short: before,
+        });
         self.autoindent = false;
         self.insert_keys = Some(Vec::new());
     }
@@ -662,14 +691,22 @@ impl Editor {
                 self.store_register(Register::Block(removed));
                 self.cursor_row = top;
                 self.cursor_col = cursor_col;
-                self.clamp_cursor_col();
                 self.set_curswant = true;
                 if op == Operator::Change {
                     self.mode = Mode::Insert;
                     self.autoindent = false;
                     self.insert_keys = Some(Vec::new());
-                    self.block_insert_rows = Some((top, bottom, cursor_col, cursor_col));
+                    self.block_insert_rows = Some(BlockInsertState {
+                        top,
+                        bottom,
+                        col: cursor_col,
+                        cursor_col,
+                        vcol: start_vcol,
+                        pad: false,
+                        skip_short: true,
+                    });
                 } else {
+                    self.clamp_cursor_col();
                     self.history.seal();
                 }
             }
@@ -720,6 +757,54 @@ impl Editor {
         }
     }
 
+    fn visual_block_tail_operator(&mut self, change: bool) {
+        let Some((top, bottom, start_vcol, _end_vcol)) = self.visual_block_vcols() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        self.visual_anchor = None;
+        self.mode = Mode::Normal;
+        let op = if change { Operator::Change } else { Operator::Delete };
+        self.record_visual_capture(op);
+        let top_line: Vec<char> = self.buffer.line(top).chars().collect();
+        let left_col = coladvance_chars(&top_line, start_vcol, true);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        let mut removed = Vec::new();
+        for row in top..=bottom {
+            let chars: Vec<char> = self.buffer.line(row).chars().collect();
+            let width = line_width(&chars);
+            if width < start_vcol {
+                continue;
+            }
+            let at = coladvance_chars(&chars, start_vcol, true).min(chars.len());
+            removed.push(chars[at..].iter().collect::<String>());
+            if at < chars.len() {
+                self.buffer.set_line(row, chars[..at].iter().collect());
+            }
+        }
+        self.store_register(Register::Block(removed));
+        self.cursor_row = top;
+        self.cursor_col = left_col;
+        self.set_curswant = true;
+        if change {
+            self.mode = Mode::Insert;
+            self.autoindent = false;
+            self.insert_keys = Some(Vec::new());
+            self.block_insert_rows = Some(BlockInsertState {
+                top,
+                bottom,
+                col: left_col,
+                cursor_col: left_col,
+                vcol: start_vcol,
+                pad: false,
+                skip_short: true,
+            });
+        } else {
+            self.clamp_cursor_col();
+            self.history.seal();
+        }
+    }
+
     pub fn take_plugin_command(&mut self) -> Option<(String, String)> {
         self.pending_plugin_command.take()
     }
@@ -757,9 +842,13 @@ impl Editor {
                 self.visual_anchor = None;
             }
             Key::Ctrl('q') => self.should_quit = true,
-            Key::Char('d') | Key::Char('x') => self.visual_line_operator(Operator::Delete),
-            Key::Char('y') => self.visual_line_operator(Operator::Yank),
-            Key::Char('c') => self.visual_line_operator(Operator::Change),
+            Key::Char('d') | Key::Char('x') | Key::Char('X') | Key::Char('D') => {
+                self.visual_line_operator(Operator::Delete)
+            }
+            Key::Char('y') | Key::Char('Y') => self.visual_line_operator(Operator::Yank),
+            Key::Char('c') | Key::Char('C') | Key::Char('S') | Key::Char('R') => {
+                self.visual_line_operator(Operator::Change)
+            }
             Key::Char('>') => self.visual_line_operator(Operator::Indent),
             Key::Char('<') => self.visual_line_operator(Operator::Dedent),
             Key::Char('~') => self.visual_line_operator(Operator::ToggleCase),
@@ -840,8 +929,13 @@ impl Editor {
             }
             Key::Ctrl('q') => self.should_quit = true,
             Key::Char('d') | Key::Char('x') => self.visual_operator(Operator::Delete),
+            Key::Char('D') | Key::Char('X') => self.visual_char_line_delete(),
             Key::Char('y') => self.visual_operator(Operator::Yank),
+            Key::Char('Y') => self.visual_line_operator(Operator::Yank),
             Key::Char('c') => self.visual_operator(Operator::Change),
+            Key::Char('C') | Key::Char('S') | Key::Char('R') => {
+                self.visual_line_operator(Operator::Change)
+            }
             Key::Char('>') => self.visual_operator(Operator::Indent),
             Key::Char('<') => self.visual_operator(Operator::Dedent),
             Key::Char('~') => self.visual_operator(Operator::ToggleCase),
@@ -986,8 +1080,38 @@ impl Editor {
         self.apply_charwise(op, from, eff_to, target, inclusive);
     }
 
+    fn visual_char_line_delete(&mut self) {
+        let Some(anchor) = self.visual_anchor.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let cursor = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        let (from, to) = order(anchor, cursor);
+        self.mode = Mode::Normal;
+        let target = self.curswant;
+        self.record_visual_capture(Operator::Delete);
+        self.cursor_row = from.row;
+        self.cursor_col = cursor.col;
+        self.apply_linewise(Operator::Delete, from.row, to.row - from.row + 1, target);
+    }
+
     fn record_visual_capture(&mut self, op: Operator) {
-        let capture = self.visual_capture.take();
+        let mut capture = self.visual_capture.take();
+        if let Some(keys) = capture.as_mut()
+            && let Some(last) = keys.last_mut()
+        {
+            let mapped = match last {
+                Key::Char('D') | Key::Char('X') => Some(Key::Char('d')),
+                Key::Char('C') | Key::Char('S') | Key::Char('R') => Some(Key::Char('c')),
+                _ => None,
+            };
+            if let Some(key) = mapped {
+                *last = key;
+            }
+        }
         match op {
             Operator::Yank => {}
             Operator::Change => {
@@ -3279,28 +3403,37 @@ impl Editor {
     }
 
     fn finish_block_insert(&mut self) {
-        let Some((top, bottom, col, _)) = self.block_insert_rows.take() else {
+        let Some(state) = self.block_insert_rows.take() else {
             return;
         };
-        let chars: Vec<char> = self.buffer.line(top).chars().collect();
+        let chars: Vec<char> = self.buffer.line(state.top).chars().collect();
         let end = self.cursor_col.min(chars.len());
-        if end <= col || col >= chars.len() {
+        if end <= state.col || state.col >= chars.len() {
             return;
         }
-        let text: String = chars[col..end].iter().collect();
-        for row in top + 1..=bottom {
+        let text: String = chars[state.col..end].iter().collect();
+        for row in state.top + 1..=state.bottom {
             if row >= self.buffer.line_count() {
                 break;
             }
-            let len = self.buffer.line(row).chars().count();
-            let at = col.min(len);
-            self.buffer.insert_str(row, at, &text);
+            let chars: Vec<char> = self.buffer.line(row).chars().collect();
+            let width = line_width(&chars);
+            if state.skip_short && width < state.vcol {
+                continue;
+            }
+            let at = coladvance_chars(&chars, state.vcol, true);
+            if state.pad && width < state.vcol {
+                let pad = " ".repeat(state.vcol - width);
+                self.buffer.insert_str(row, at, &format!("{pad}{text}"));
+            } else {
+                self.buffer.insert_str(row, at, &text);
+            }
         }
     }
 
     fn handle_insert(&mut self, key: Key) {
         if key == Key::Esc {
-            let block_cursor = self.block_insert_rows.map(|rows| rows.3);
+            let block_cursor = self.block_insert_rows.map(|state| state.cursor_col);
             self.finish_block_insert();
             if self.insert_repeat > 1 {
                 let extra = self.insert_repeat - 1;
