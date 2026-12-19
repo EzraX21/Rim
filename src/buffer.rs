@@ -4,6 +4,51 @@ use std::path::{Path, PathBuf};
 
 use ropey::{Rope, RopeSlice};
 
+const MAX_LINE: usize = usize::MAX / 2;
+
+#[derive(Clone, Copy)]
+pub struct LineAdjust {
+    pub line1: usize,
+    pub line2: usize,
+    pub amount: Option<isize>,
+    pub amount_after: isize,
+}
+
+impl LineAdjust {
+    pub fn adjust(&self, row: usize) -> usize {
+        let lnum = row + 1;
+        let new_lnum = if lnum >= self.line1 && lnum <= self.line2 {
+            match self.amount {
+                Some(amount) => (lnum as isize + amount).max(1) as usize,
+                None => self.line1,
+            }
+        } else if self.amount_after != 0 && lnum > self.line2 {
+            (lnum as isize + self.amount_after).max(1) as usize
+        } else {
+            lnum
+        };
+        new_lnum.saturating_sub(1)
+    }
+}
+
+fn insert_adjust(line1: usize, count: usize) -> LineAdjust {
+    LineAdjust {
+        line1,
+        line2: MAX_LINE,
+        amount: Some(count as isize),
+        amount_after: 0,
+    }
+}
+
+fn delete_adjust(line1: usize, count: usize) -> LineAdjust {
+    LineAdjust {
+        line1,
+        line2: line1 + count - 1,
+        amount: None,
+        amount_after: -(count as isize),
+    }
+}
+
 fn line_bounds(rope: &Rope, row: usize) -> Option<(usize, usize)> {
     if row >= rope.len_lines() {
         return None;
@@ -23,6 +68,7 @@ pub struct Buffer {
     rope: Rope,
     path: Option<PathBuf>,
     dirty: bool,
+    adjustments: Vec<LineAdjust>,
 }
 
 impl Buffer {
@@ -40,6 +86,7 @@ impl Buffer {
             rope,
             path,
             dirty: false,
+            adjustments: Vec::new(),
         })
     }
 
@@ -78,6 +125,11 @@ impl Buffer {
     pub fn restore_rope(&mut self, rope: Rope, dirty: bool) {
         self.rope = rope;
         self.dirty = dirty;
+        self.adjustments.clear();
+    }
+
+    pub fn take_adjustments(&mut self) -> Vec<LineAdjust> {
+        std::mem::take(&mut self.adjustments)
     }
 
     fn char_at(&self, row: usize, char_col: usize) -> Option<usize> {
@@ -90,6 +142,9 @@ impl Buffer {
         let Some(at) = self.char_at(row, char_col) else {
             return;
         };
+        if ch == '\n' {
+            self.adjustments.push(insert_adjust(row + 2, 1));
+        }
         self.rope.insert_char(at, ch);
         self.dirty = true;
     }
@@ -108,6 +163,7 @@ impl Buffer {
             let (prev_start, prev_end) = line_bounds(&self.rope, row - 1)?;
             let prev_len = prev_end - prev_start;
             self.rope.remove(prev_end..prev_end + 1);
+            self.adjustments.push(delete_adjust(row + 1, 1));
             self.dirty = true;
             return Some((row - 1, prev_len));
         }
@@ -124,6 +180,7 @@ impl Buffer {
             self.dirty = true;
         } else if row + 1 < self.line_count() {
             self.rope.remove(end..end + 1);
+            self.adjustments.push(delete_adjust(row + 2, 1));
             self.dirty = true;
         }
     }
@@ -134,6 +191,7 @@ impl Buffer {
         };
         let at = start + char_col.min(end - start);
         self.rope.insert_char(at, '\n');
+        self.adjustments.push(insert_adjust(row + 2, 1));
         self.dirty = true;
     }
 
@@ -141,6 +199,10 @@ impl Buffer {
         let Some(at) = self.char_at(row, char_col) else {
             return;
         };
+        let newlines = text.matches('\n').count();
+        if newlines > 0 {
+            self.adjustments.push(insert_adjust(row + 2, newlines));
+        }
         self.rope.insert(at, text);
         self.dirty = true;
     }
@@ -156,6 +218,9 @@ impl Buffer {
         };
         let mut block = new_lines.join("\n");
         block.push('\n');
+        if !new_lines.is_empty() {
+            self.adjustments.push(insert_adjust(row + 1, new_lines.len()));
+        }
         if row == self.line_count() && at > 0 && self.rope.char(at - 1) != '\n' {
             self.rope.insert_char(at, '\n');
             self.rope.insert(at + 1, &block);
@@ -174,6 +239,10 @@ impl Buffer {
         let Some((start, end)) = line_bounds(&self.rope, row) else {
             return;
         };
+        let newlines = text.matches('\n').count();
+        if newlines > 0 {
+            self.adjustments.push(insert_adjust(row + 2, newlines));
+        }
         self.rope.remove(start..end);
         self.rope.insert(start, &text);
         self.dirty = true;
@@ -188,6 +257,10 @@ impl Buffer {
         let hi = start + col_end.min(len).max(col_start.min(len));
         if lo > hi {
             return;
+        }
+        let newlines = text.matches('\n').count();
+        if newlines > 0 {
+            self.adjustments.push(insert_adjust(row + 2, newlines));
         }
         self.rope.remove(lo..hi);
         self.rope.insert(lo, text);
@@ -214,6 +287,7 @@ impl Buffer {
         let Some((start, end)) = line_bounds(&self.rope, row) else {
             return;
         };
+        self.adjustments.push(delete_adjust(row + 1, 1));
         let remove_end = if end < self.rope.len_chars() && self.rope.char(end) == '\n' {
             end + 1
         } else if end < self.rope.len_chars() && self.rope.char(end) == '\r' {

@@ -13,6 +13,7 @@ English | [中文](README.md)
 - **Visual mode** — characterwise, linewise, and blockwise selection with counted motions, text objects (including line/block modes and extending an existing selection), delete, yank, change, put, block insert, indent (`>`/`<`), and case conversion (`~`/`U`/`u`)
 - **Registers** — unnamed and named registers (`"a`–`"z`), with uppercase append
 - **Marks** — `m{a-z}` / `m{A-Z}` set marks, `'{mark}` jumps to the first non-blank of the mark line, backtick + `{mark}` jumps to the exact position, and `''` returns to the previous jump position; works with operators and Visual modes
+- **Jumplist** — `<C-o>` jumps to older positions, `<C-i>` / `<Tab>` jumps to newer positions, with counts (e.g. `2<C-o>`)
 - **Macros** — record and replay with `q{reg}`, `@{reg}`, `@@`
 - **Dot-repeat** — repeat the last change with `.`, including visual-mode changes
 - **Undo/redo** — snapshot-based history with cursor restoration
@@ -84,6 +85,7 @@ Key bindings follow Vim. Some notable commands:
 | `"` | Select register |
 | `q` / `@` | Record / replay macro |
 | `.` | Repeat last change |
+| `<C-o>`, `<C-i>`, `<Tab>` | Jump to older / newer positions in the jump list |
 | `u`, `<C-r>` | Undo, redo |
 | `<C-s>` | Save |
 | `:` | Command line (`:q`, `:q!`, `:w`, `:wq`, `:noh`, `:set hlsearch`) |

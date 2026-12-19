@@ -1,12 +1,16 @@
+use std::collections::HashMap;
+
 use ropey::Rope;
 
 use crate::buffer::Buffer;
+use crate::editor::Pos;
 
 pub struct Edit {
     rope: Rope,
     row: usize,
     col: usize,
     dirty: bool,
+    marks: HashMap<char, Pos>,
 }
 
 pub struct History {
@@ -24,13 +28,20 @@ impl History {
         }
     }
 
-    pub fn snapshot(&mut self, buffer: &Buffer, row: usize, col: usize) {
+    pub fn snapshot(
+        &mut self,
+        buffer: &Buffer,
+        row: usize,
+        col: usize,
+        marks: &HashMap<char, Pos>,
+    ) {
         if self.group.is_none() {
             self.group = Some(Edit {
                 rope: buffer.clone_rope(),
                 row,
                 col,
                 dirty: buffer.is_dirty(),
+                marks: marks.clone(),
             });
         }
         self.redo.clear();
@@ -42,39 +53,79 @@ impl History {
         }
     }
 
-    pub fn undo(&mut self, buffer: &mut Buffer, row: &mut usize, col: &mut usize) -> bool {
+    pub fn undo_target_rope(&self) -> Option<Rope> {
+        self.undo.last().map(|edit| edit.rope.clone())
+    }
+
+    pub fn redo_target_rope(&self) -> Option<Rope> {
+        self.redo.last().map(|edit| edit.rope.clone())
+    }
+
+    pub fn forget_mark(&mut self, ch: char) {
+        if !self.redo.is_empty() {
+            if let Some(edit) = self.redo.last_mut() {
+                edit.marks.remove(&ch);
+            }
+        } else if let Some(edit) = self.undo.last_mut() {
+            edit.marks.remove(&ch);
+        }
+    }
+
+    pub fn undo(
+        &mut self,
+        buffer: &mut Buffer,
+        row: &mut usize,
+        col: &mut usize,
+        marks: &mut HashMap<char, Pos>,
+        marks_before: HashMap<char, Pos>,
+    ) -> bool {
         self.seal();
         let Some(edit) = self.undo.pop() else {
             return false;
         };
         let current = Edit {
             rope: buffer.clone_rope(),
-            row: *row,
-            col: *col,
+            row: edit.row,
+            col: edit.col,
             dirty: buffer.is_dirty(),
+            marks: marks_before,
         };
         self.redo.push(current);
         buffer.restore_rope(edit.rope, edit.dirty);
         *row = edit.row;
         *col = edit.col;
+        for (ch, pos) in edit.marks {
+            marks.insert(ch, pos);
+        }
         true
     }
 
-    pub fn redo(&mut self, buffer: &mut Buffer, row: &mut usize, col: &mut usize) -> bool {
+    pub fn redo(
+        &mut self,
+        buffer: &mut Buffer,
+        row: &mut usize,
+        col: &mut usize,
+        marks: &mut HashMap<char, Pos>,
+        marks_before: HashMap<char, Pos>,
+    ) -> bool {
         self.seal();
         let Some(edit) = self.redo.pop() else {
             return false;
         };
         let current = Edit {
             rope: buffer.clone_rope(),
-            row: *row,
-            col: *col,
+            row: edit.row,
+            col: edit.col,
             dirty: buffer.is_dirty(),
+            marks: marks_before,
         };
         self.undo.push(current);
         buffer.restore_rope(edit.rope, edit.dirty);
         *row = edit.row;
         *col = edit.col;
+        for (ch, pos) in edit.marks {
+            marks.insert(ch, pos);
+        }
         true
     }
 }
@@ -94,17 +145,18 @@ mod tests {
         let mut b = buf();
         let mut h = History::new();
         let (mut row, mut col) = (0, 0);
+        let mut marks = HashMap::new();
 
-        h.snapshot(&b, row, col);
+        h.snapshot(&b, row, col, &marks);
         b.insert_char(0, 0, 'X');
         h.seal();
         assert_eq!(b.line(0), "Xabc");
 
-        assert!(h.undo(&mut b, &mut row, &mut col));
+        assert!(h.undo(&mut b, &mut row, &mut col, &mut marks, HashMap::new()));
         assert_eq!(b.line(0), "abc");
         assert!(!b.is_dirty());
 
-        assert!(h.redo(&mut b, &mut row, &mut col));
+        assert!(h.redo(&mut b, &mut row, &mut col, &mut marks, HashMap::new()));
         assert_eq!(b.line(0), "Xabc");
         assert!(b.is_dirty());
     }
@@ -114,17 +166,18 @@ mod tests {
         let mut b = buf();
         let mut h = History::new();
         let (mut row, mut col) = (0, 0);
+        let mut marks = HashMap::new();
 
-        h.snapshot(&b, row, col);
+        h.snapshot(&b, row, col, &marks);
         b.insert_char(0, 0, 'a');
-        h.snapshot(&b, row, col);
+        h.snapshot(&b, row, col, &marks);
         b.insert_char(0, 1, 'b');
         h.seal();
         assert_eq!(b.line(0), "ababc");
 
-        assert!(h.undo(&mut b, &mut row, &mut col));
+        assert!(h.undo(&mut b, &mut row, &mut col, &mut marks, HashMap::new()));
         assert_eq!(b.line(0), "abc");
-        assert!(!h.undo(&mut b, &mut row, &mut col));
+        assert!(!h.undo(&mut b, &mut row, &mut col, &mut marks, HashMap::new()));
     }
 
     #[test]
@@ -132,12 +185,13 @@ mod tests {
         let mut b = buf();
         let mut h = History::new();
         let (mut row, mut col) = (0, 2);
+        let mut marks = HashMap::new();
 
-        h.snapshot(&b, 0, 1);
+        h.snapshot(&b, 0, 1, &marks);
         b.insert_char(0, 1, 'Z');
         h.seal();
 
-        assert!(h.undo(&mut b, &mut row, &mut col));
+        assert!(h.undo(&mut b, &mut row, &mut col, &mut marks, HashMap::new()));
         assert_eq!((row, col), (0, 1));
     }
 }

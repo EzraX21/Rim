@@ -3,7 +3,9 @@ use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use crate::buffer::Buffer;
+use ropey::Rope;
+
+use crate::buffer::{Buffer, LineAdjust};
 use crate::history::History;
 use crate::input::{self, Key};
 use crate::plugin::PluginHost;
@@ -184,6 +186,9 @@ pub struct Editor {
     mark_op_req: Option<MarkOpReq>,
     marks: std::collections::HashMap<char, Pos>,
     last_jump: Option<Pos>,
+    pcmark_prev: Option<Pos>,
+    jumplist: Vec<Pos>,
+    jumplist_idx: usize,
 }
 
 struct TextObjReq {
@@ -266,6 +271,9 @@ impl Editor {
             mark_op_req: None,
             marks: std::collections::HashMap::new(),
             last_jump: None,
+            pcmark_prev: None,
+            jumplist: Vec::new(),
+            jumplist_idx: 0,
         };
         editor.cursor_col = editor.first_non_blank();
         editor.curswant = editor.cursor_vcol();
@@ -358,6 +366,7 @@ impl Editor {
             if let Key::Char(ch) = key
                 && ch.is_ascii_alphabetic()
             {
+                self.history.forget_mark(ch);
                 self.marks.insert(
                     ch,
                     Pos {
@@ -410,6 +419,8 @@ impl Editor {
     }
 
     fn finish_key(&mut self, before: Mode, key: Key) {
+        self.sync_adjustments();
+        self.check_pcmark();
         if self.visual_capture.is_none() && !is_visual_mode(before) && is_visual_mode(self.mode) {
             self.visual_capture = Some(vec![key]);
         }
@@ -519,7 +530,7 @@ impl Editor {
         };
         self.visual_anchor = None;
         self.mode = Mode::Normal;
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         for (i, text) in lines.iter().enumerate() {
             let row = top + i;
             if row >= self.buffer.line_count() {
@@ -538,7 +549,7 @@ impl Editor {
         let col = if before { left } else { right + 1 };
         self.visual_anchor = None;
         self.mode = Mode::Insert;
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         self.cursor_row = top;
         self.cursor_col = col.min(self.line_len());
         self.block_insert_rows = Some((top, bottom, col, left));
@@ -623,7 +634,7 @@ impl Editor {
                 self.set_curswant = true;
             }
             Operator::Delete | Operator::Change => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 let mut removed = Vec::new();
                 let mut cursor_col = block_col;
                 for row in top..=bottom {
@@ -663,7 +674,7 @@ impl Editor {
                 }
             }
             Operator::ToggleCase | Operator::Upper | Operator::Lower => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 for row in top..=bottom {
                     let chars: Vec<char> = self.buffer.line(row).chars().collect();
                     let bd = block_prep(&chars, start_vcol, end_vcol, false, false);
@@ -684,7 +695,7 @@ impl Editor {
             }
             Operator::Indent | Operator::Dedent => {
                 let left = op == Operator::Dedent;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 for row in top..=bottom {
                     let chars: Vec<char> = self.buffer.line(row).chars().collect();
                     if chars.is_empty() {
@@ -1239,7 +1250,7 @@ impl Editor {
             Key::Char('o') => {
                 self.insert_entry = Some(Key::Char('o'));
                 self.insert_repeat = count.unwrap_or(1);
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 self.buffer.split_line(self.cursor_row, self.line_len());
                 self.cursor_row += 1;
                 self.cursor_col = 0;
@@ -1248,7 +1259,7 @@ impl Editor {
             Key::Char('O') => {
                 self.insert_entry = Some(Key::Char('O'));
                 self.insert_repeat = count.unwrap_or(1);
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 self.buffer.insert_lines(self.cursor_row, &[String::new()]);
                 self.cursor_col = 0;
                 self.enter_insert();
@@ -1350,6 +1361,8 @@ impl Editor {
             }
             Key::Char('n') => self.search_next(self.search_backwards),
             Key::Char('N') => self.search_next(!self.search_backwards),
+            Key::Ctrl('o') => self.jump_list(-(count.unwrap_or(1) as isize)),
+            Key::Tab | Key::Ctrl('i') => self.jump_list(count.unwrap_or(1) as isize),
             Key::PageUp => self.page_move(-1),
             Key::PageDown => self.page_move(1),
             _ => {}
@@ -1579,6 +1592,7 @@ impl Editor {
             cur = t;
         }
         let _ = start;
+        self.set_pcmark();
         self.apply_operator_range(op, Key::Char('%'), count, start, cur, true);
     }
 
@@ -1636,7 +1650,130 @@ impl Editor {
         }
     }
 
-    fn resolve_mark(&self, ch: char) -> Option<Pos> {
+    fn apply_line_adjustments(&mut self, adjustments: &[LineAdjust]) {
+        for adj in adjustments {
+            for pos in self.marks.values_mut() {
+                pos.row = adj.adjust(pos.row);
+            }
+            if let Some(pos) = &mut self.last_jump {
+                pos.row = adj.adjust(pos.row);
+            }
+            if let Some(pos) = &mut self.pcmark_prev {
+                pos.row = adj.adjust(pos.row);
+            }
+            for pos in &mut self.jumplist {
+                pos.row = adj.adjust(pos.row);
+            }
+        }
+    }
+
+    fn sync_adjustments(&mut self) {
+        let adjustments = self.buffer.take_adjustments();
+        if !adjustments.is_empty() {
+            self.apply_line_adjustments(&adjustments);
+        }
+    }
+
+    fn set_pcmark(&mut self) {
+        self.sync_adjustments();
+        let cur = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        self.pcmark_prev = self.last_jump;
+        self.last_jump = Some(cur);
+        if self.jumplist.len() >= 100 {
+            self.jumplist.remove(0);
+        }
+        self.jumplist.push(cur);
+        self.jumplist_idx = self.jumplist.len();
+    }
+
+    fn check_pcmark(&mut self) {
+        if let Some(prev) = self.pcmark_prev.take()
+            && let Some(pc) = self.last_jump
+            && pc
+                == (Pos {
+                    row: self.cursor_row,
+                    col: self.cursor_col,
+                })
+        {
+            self.last_jump = Some(prev);
+        }
+    }
+
+    fn cleanup_jumplist(&mut self) {
+        let mut to = 0usize;
+        let len = self.jumplist.len();
+        for from in 0..len {
+            if self.jumplist_idx == from {
+                self.jumplist_idx = to;
+            }
+            let dup = (from + 1..len).any(|i| self.jumplist[i].row == self.jumplist[from].row);
+            if dup {
+                continue;
+            }
+            if to != from {
+                self.jumplist[to] = self.jumplist[from];
+            }
+            to += 1;
+        }
+        if self.jumplist_idx == len {
+            self.jumplist_idx = to;
+        }
+        self.jumplist.truncate(to);
+        if self.jumplist_idx == self.jumplist.len()
+            && !self.jumplist.is_empty()
+            && self.jumplist[self.jumplist.len() - 1].row == self.cursor_row
+        {
+            self.jumplist.pop();
+            self.jumplist_idx -= 1;
+        }
+    }
+
+    fn get_jumplist(&mut self, count: isize) -> Option<Pos> {
+        self.cleanup_jumplist();
+        if self.jumplist.is_empty() {
+            return None;
+        }
+        let target = self.jumplist_idx as isize + count;
+        if target < 0 || target >= self.jumplist.len() as isize {
+            return None;
+        }
+        if self.jumplist_idx == self.jumplist.len() {
+            self.set_pcmark();
+            self.jumplist_idx -= 1;
+            let target = self.jumplist_idx as isize + count;
+            if target < 0 {
+                return None;
+            }
+        }
+        self.jumplist_idx = (self.jumplist_idx as isize + count) as usize;
+        Some(self.jumplist[self.jumplist_idx])
+    }
+
+    fn jump_list(&mut self, count: isize) {
+        self.sync_adjustments();
+        let Some(target) = self.get_jumplist(count) else {
+            self.beep = true;
+            return;
+        };
+        let last = self.buffer.line_count().saturating_sub(1);
+        let row = target.row.min(last);
+        let len = self.line_len_at(row);
+        let col = if len == 0 {
+            0
+        } else {
+            target.col.min(len - 1)
+        };
+        self.cursor_row = row;
+        self.cursor_col = col;
+        self.clamp_cursor_col();
+        self.set_curswant = true;
+    }
+
+    fn resolve_mark(&mut self, ch: char) -> Option<Pos> {
+        self.sync_adjustments();
         if ch.is_ascii_alphabetic() {
             self.marks.get(&ch).copied()
         } else if matches!(ch, '\'' | '`') {
@@ -1651,6 +1788,7 @@ impl Editor {
             self.beep = true;
             return;
         };
+        self.set_pcmark();
         let last = self.buffer.line_count().saturating_sub(1);
         let row = target.row.min(last);
         let col = if linewise {
@@ -1658,14 +1796,6 @@ impl Editor {
         } else {
             target.col.min(self.line_len_at(row).saturating_sub(1))
         };
-        let current = Pos {
-            row: self.cursor_row,
-            col: self.cursor_col,
-        };
-        let dest = Pos { row, col };
-        if dest != current {
-            self.last_jump = Some(current);
-        }
         self.cursor_row = row;
         self.cursor_col = col;
         self.clamp_cursor_col();
@@ -1677,6 +1807,7 @@ impl Editor {
             self.beep = true;
             return;
         };
+        self.set_pcmark();
         let last = self.buffer.line_count().saturating_sub(1);
         let row = target.row.min(last);
         if req.linewise {
@@ -1830,7 +1961,7 @@ impl Editor {
         {
             match op {
                 Operator::Change => {
-                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                     self.cursor_row = start.row;
                     self.cursor_col = start.col;
                     self.mode = Mode::Insert;
@@ -2344,13 +2475,7 @@ impl Editor {
             }
         }
         if found {
-            let current = Pos {
-                row: self.cursor_row,
-                col: self.cursor_col,
-            };
-            if cur != current {
-                self.last_jump = Some(current);
-            }
+            self.set_pcmark();
             self.cursor_row = cur.row;
             self.cursor_col = cur.col;
             self.set_curswant = true;
@@ -2867,7 +2992,7 @@ impl Editor {
         if self.cursor_row + 1 >= self.buffer.line_count() {
             return;
         }
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         let col = self.cursor_col;
         let mut joined = count.saturating_sub(1).max(1);
         while joined > 0 && self.cursor_row + 1 < self.buffer.line_count() {
@@ -2886,7 +3011,7 @@ impl Editor {
     fn shift_lines(&mut self, indent: bool, start_row: usize, count: usize, target_vcol: usize) {
         const SHIFT: usize = 8;
         self.set_curswant = true;
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         let last = (start_row + count).min(self.buffer.line_count());
         let mut row = start_row;
         while row < last {
@@ -2928,7 +3053,7 @@ impl Editor {
             return;
         }
         if matches!(op, Operator::ToggleCase | Operator::Upper | Operator::Lower) {
-            self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+            self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
             let last = (start_row + count).min(self.buffer.line_count());
             let mut row = start_row;
             while row < last {
@@ -2956,7 +3081,7 @@ impl Editor {
                 self.status = "yanked".to_string();
             }
             Operator::Delete => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 let mut removed = Vec::with_capacity(count);
                 for _ in 0..count {
                     if self.buffer.line_count() <= 1 {
@@ -2973,7 +3098,7 @@ impl Editor {
                 self.history.seal();
             }
             Operator::Change => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 let prefix: String = self
                     .buffer
                     .line(start_row)
@@ -3029,7 +3154,7 @@ impl Editor {
             return;
         }
         if matches!(op, Operator::ToggleCase | Operator::Upper | Operator::Lower) {
-            self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+            self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
             self.case_change_range(op, from, to, inclusive_end);
             self.cursor_row = from.row;
             self.cursor_col = from.col;
@@ -3045,7 +3170,7 @@ impl Editor {
                     self.status = "yanked".to_string();
                 }
                 Operator::Change => {
-                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                     self.cursor_row = from.row;
                     self.cursor_col = from.col;
                     self.mode = Mode::Insert;
@@ -3063,7 +3188,7 @@ impl Editor {
                 self.status = "yanked".to_string();
             }
             Operator::Delete => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 self.store_register(Register::Charwise(text));
                 self.delete_range(from, to, inclusive_end);
                 self.cursor_row = from.row;
@@ -3072,7 +3197,7 @@ impl Editor {
                 self.history.seal();
             }
             Operator::Change => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 self.store_register(Register::Charwise(text));
                 self.delete_range(from, to, inclusive_end);
                 self.cursor_row = from.row;
@@ -3258,29 +3383,29 @@ impl Editor {
             Key::Ctrl('u') => self.undo(),
             Key::Char(ch) => {
                 self.autoindent = false;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 self.insert_char(ch);
             }
             Key::Enter => {
                 self.autoindent = false;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 self.newline();
             }
             Key::Backspace => {
                 if self.autoindent {
-                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                     let row = self.cursor_row;
                     if row < self.buffer.line_count() {
                         self.buffer.set_line(row, String::new());
                     }
                     self.cursor_col = 0;
                 } else {
-                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                     self.backspace();
                 }
             }
             Key::Delete => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 self.delete_forward();
             }
             Key::Left => self.move_left(),
@@ -3291,7 +3416,7 @@ impl Editor {
             Key::End => self.cursor_col = self.line_len(),
             Key::Tab => {
                 self.autoindent = false;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 self.insert_char('\t');
             }
             _ => {}
@@ -3432,7 +3557,7 @@ impl Editor {
             }
             Key::Char('o') => {
                 self.insert_repeat = count;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 self.buffer.split_line(self.cursor_row, self.line_len());
                 self.cursor_row += 1;
                 self.cursor_col = 0;
@@ -3440,7 +3565,7 @@ impl Editor {
             }
             Key::Char('O') => {
                 self.insert_repeat = count;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
                 self.buffer.insert_lines(self.cursor_row, &[String::new()]);
                 self.cursor_col = 0;
                 self.enter_insert();
@@ -3457,7 +3582,7 @@ impl Editor {
     }
 
     fn enter_insert(&mut self) {
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         self.mode = Mode::Insert;
         self.insert_keys = Some(Vec::new());
     }
@@ -3508,7 +3633,7 @@ impl Editor {
             return;
         }
         let end = (self.cursor_col + count).min(len);
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         for col in self.cursor_col..end {
             self.buffer.delete_char_at(self.cursor_row, col);
             self.buffer.insert_char(self.cursor_row, col, ch);
@@ -3522,7 +3647,7 @@ impl Editor {
         if self.cursor_row + 1 >= self.buffer.line_count() {
             return;
         }
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         let mut joined = count.saturating_sub(1).max(1);
         let mut first = true;
         while joined > 0 && self.cursor_row + 1 < self.buffer.line_count() {
@@ -3592,7 +3717,7 @@ impl Editor {
         if self.line_len() == 0 {
             return;
         }
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         let mut col = self.cursor_col;
         for _ in 0..count {
             let Some(ch) = self.buffer.line(self.cursor_row).chars().nth(col) else {
@@ -3620,7 +3745,7 @@ impl Editor {
         if self.cursor_col >= self.line_len() {
             return;
         }
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         for _ in 0..count {
             if self.cursor_col >= self.line_len() {
                 break;
@@ -3776,7 +3901,7 @@ impl Editor {
             self.status = "nothing in register".to_string();
             return;
         };
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col);
+        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
         match reg {
             Register::Linewise(lines) => {
                 let mut block = Vec::with_capacity(lines.len() * count);
@@ -3926,14 +4051,7 @@ impl Editor {
             };
             if let Some(byte_idx) = found {
                 let char_col = line[..byte_idx].chars().count();
-                let current = Pos {
-                    row: self.cursor_row,
-                    col: self.cursor_col,
-                };
-                let dest = Pos { row, col: char_col };
-                if dest != current {
-                    self.last_jump = Some(current);
-                }
+                self.set_pcmark();
                 self.cursor_row = row;
                 self.cursor_col = char_col;
                 return;
@@ -3942,9 +4060,84 @@ impl Editor {
         self.status = format!("pattern not found: {}", self.last_search);
     }
 
+    fn rope_lines(rope: &Rope) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut current = String::new();
+        for ch in rope.chars() {
+            if ch == '\n' {
+                if current.ends_with('\r') {
+                    current.pop();
+                }
+                lines.push(std::mem::take(&mut current));
+            } else {
+                current.push(ch);
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines
+    }
+
+    fn diff_line_adjust(old: &[String], new: &[String]) -> Option<LineAdjust> {
+        let mut prefix = 0;
+        while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < old.len() - prefix
+            && suffix < new.len() - prefix
+            && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let oldsize = old.len() - prefix - suffix;
+        let newsize = new.len() - prefix - suffix;
+        if oldsize == 0 && newsize == 0 {
+            return None;
+        }
+        Some(LineAdjust {
+            line1: prefix + 1,
+            line2: prefix + oldsize,
+            amount: None,
+            amount_after: newsize as isize - oldsize as isize,
+        })
+    }
+
+    fn history_line_adjust(&self, target: &Rope) -> Option<LineAdjust> {
+        let old: Vec<String> = (0..self.buffer.line_count())
+            .map(|row| self.buffer.line_string(row))
+            .collect();
+        let new = Self::rope_lines(target);
+        Self::diff_line_adjust(&old, &new)
+    }
+
     fn undo(&mut self) {
-        if self.history.undo(&mut self.buffer, &mut self.cursor_row, &mut self.cursor_col) {
+        self.sync_adjustments();
+        let Some(target) = self.history.undo_target_rope() else {
+            self.status = "already at oldest change".to_string();
+            self.set_curswant = true;
+            return;
+        };
+        self.set_pcmark();
+        let adjust = self.history_line_adjust(&target);
+        let marks_before = self.marks.clone();
+        if let Some(adj) = adjust {
+            self.apply_line_adjustments(&[adj]);
+        }
+        if self.history.undo(
+            &mut self.buffer,
+            &mut self.cursor_row,
+            &mut self.cursor_col,
+            &mut self.marks,
+            marks_before,
+        ) {
             self.status = "undo".to_string();
+            let last = self.buffer.line_count().saturating_sub(1);
+            self.cursor_row = self.cursor_row.min(last);
             self.clamp_cursor_col();
         } else {
             self.status = "already at oldest change".to_string();
@@ -3953,8 +4146,28 @@ impl Editor {
     }
 
     fn redo(&mut self) {
-        if self.history.redo(&mut self.buffer, &mut self.cursor_row, &mut self.cursor_col) {
+        self.sync_adjustments();
+        let Some(target) = self.history.redo_target_rope() else {
+            self.status = "already at newest change".to_string();
+            self.set_curswant = true;
+            return;
+        };
+        self.set_pcmark();
+        let adjust = self.history_line_adjust(&target);
+        let marks_before = self.marks.clone();
+        if let Some(adj) = adjust {
+            self.apply_line_adjustments(&[adj]);
+        }
+        if self.history.redo(
+            &mut self.buffer,
+            &mut self.cursor_row,
+            &mut self.cursor_col,
+            &mut self.marks,
+            marks_before,
+        ) {
             self.status = "redo".to_string();
+            let last = self.buffer.line_count().saturating_sub(1);
+            self.cursor_row = self.cursor_row.min(last);
             self.clamp_cursor_col();
         } else {
             self.status = "already at newest change".to_string();
@@ -4119,18 +4332,11 @@ impl Editor {
     }
 
     fn goto_line(&mut self, row: usize) {
+        self.set_pcmark();
         let last = self.buffer.line_count().saturating_sub(1);
         let row = row.min(last);
         let one_more = self.one_more();
         let col = self.coladvance_on_row(row, self.curswant, one_more);
-        let current = Pos {
-            row: self.cursor_row,
-            col: self.cursor_col,
-        };
-        let dest = Pos { row, col };
-        if dest != current {
-            self.last_jump = Some(current);
-        }
         self.cursor_row = row;
         self.cursor_col = col;
     }
