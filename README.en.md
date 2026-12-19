@@ -17,7 +17,7 @@ English | [中文](README.md)
 - **Macros** — record and replay with `q{reg}`, `@{reg}`, `@@`
 - **Dot-repeat** — repeat the last change with `.`, including visual-mode changes
 - **Undo/redo** — snapshot-based history with cursor restoration
-- **Search** — regex search (`/`, `?`), `n`/`N`, match highlighting, `:noh`
+- **Search** — regex search (`/`, `?`) including multi-line matches via `\n`, `n`/`N` with counts, match highlighting, `:noh`
 - **Editing commands** — `x`, `X`, `r`, `~`, `D`, `C`, `Y`, `S`, `s`, `J`, `gJ`, `p`/`P`
 - **Embedded Lua plugins** — define custom commands and hook editor events via a `vim` Lua API
 - **UTF-8 and display-width aware** — uses `ropey` for the buffer and `unicode-width` for rendering
@@ -140,4 +140,4 @@ cargo test
 
 ## Status
 
-Rim is under active development. The core editing model is in place; features such as a persistent undo tree, macro persistence, multi-line regex search, and additional Vim commands are still being added.
+Rim is under active development. The core editing model is in place; features such as a persistent undo tree, macro persistence, and additional Vim commands are still being added.

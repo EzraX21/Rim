@@ -1483,8 +1483,8 @@ impl Editor {
                 self.search_backwards = true;
                 self.command_line.clear();
             }
-            Key::Char('n') => self.search_next(self.search_backwards),
-            Key::Char('N') => self.search_next(!self.search_backwards),
+            Key::Char('n') => self.search_next(self.search_backwards, count.unwrap_or(1)),
+            Key::Char('N') => self.search_next(!self.search_backwards, count.unwrap_or(1)),
             Key::Ctrl('o') => self.jump_list(-(count.unwrap_or(1) as isize)),
             Key::Tab | Key::Ctrl('i') => self.jump_list(count.unwrap_or(1) as isize),
             Key::PageUp => self.page_move(-1),
@@ -3591,10 +3591,10 @@ impl Editor {
                 self.mode = Mode::Normal;
                 if pattern.is_empty() {
                     if !self.last_search.is_empty() {
-                        self.search_next(self.search_backwards);
+                        self.search_next(self.search_backwards, 1);
                     }
                 } else {
-                    match regex::Regex::new(&pattern) {
+                    match regex::RegexBuilder::new(&pattern).multi_line(true).build() {
                         Ok(re) => {
                             self.last_search = pattern;
                             self.search_re = Some(re);
@@ -4119,78 +4119,150 @@ impl Editor {
         self.cursor_col = pos.col;
     }
 
-    pub fn search_matches(&self, row: usize) -> Vec<(usize, usize)> {
+    pub fn search_highlights(&self) -> Vec<Vec<(usize, usize)>> {
+        let total = self.buffer.line_count();
+        let mut out = vec![Vec::new(); total];
         if !self.search_highlight {
-            return Vec::new();
+            return out;
         }
         let Some(re) = self.search_re.as_ref() else {
-            return Vec::new();
+            return out;
         };
-        let line = self.buffer.line_string(row);
-        re.find_iter(&line)
-            .map(|m| {
-                let start_col = line[..m.start()].chars().count();
-                let end_col = line[..m.end()].chars().count();
-                (start_col, end_col)
-            })
-            .collect()
+        let (text, line_starts, line_byte_lens) = self.search_text();
+        for m in re.find_iter(&text) {
+            if m.start() == m.end() {
+                continue;
+            }
+            let start_row = line_starts
+                .partition_point(|&s| s <= m.start())
+                .saturating_sub(1)
+                .min(total.saturating_sub(1));
+            let last_byte = m.end().saturating_sub(1);
+            let end_row = line_starts
+                .partition_point(|&s| s <= last_byte)
+                .saturating_sub(1)
+                .min(total.saturating_sub(1));
+            for row in start_row..=end_row {
+                let line_start = line_starts[row];
+                let line_end = line_start + line_byte_lens[row];
+                let lo = m.start().max(line_start);
+                let hi = m.end().min(line_end);
+                if lo < hi {
+                    let start_col = text[line_start..lo].chars().count();
+                    let end_col = text[line_start..hi].chars().count();
+                    if end_col > start_col {
+                        out[row].push((start_col, end_col));
+                    }
+                }
+            }
+        }
+        out
     }
 
-    fn search_next(&mut self, backwards: bool) {
+    fn search_text(&self) -> (String, Vec<usize>, Vec<usize>) {
+        let total = self.buffer.line_count();
+        let mut text = String::new();
+        let mut line_starts = Vec::with_capacity(total);
+        let mut line_byte_lens = Vec::with_capacity(total);
+        for row in 0..total {
+            if row > 0 {
+                text.push('\n');
+            }
+            line_starts.push(text.len());
+            let line = self.buffer.line_string(row);
+            line_byte_lens.push(line.len());
+            text.push_str(&line);
+        }
+        (text, line_starts, line_byte_lens)
+    }
+
+    fn byte_to_search_pos(
+        text: &str,
+        line_starts: &[usize],
+        line_byte_lens: &[usize],
+        byte: usize,
+    ) -> Pos {
+        let row = line_starts
+            .partition_point(|&s| s <= byte)
+            .saturating_sub(1)
+            .min(line_starts.len().saturating_sub(1));
+        let line_start = line_starts[row];
+        let offset = byte.saturating_sub(line_start);
+        let content_len = line_byte_lens[row];
+        let col = if offset >= content_len {
+            text[line_start..line_start + content_len]
+                .chars()
+                .count()
+                .saturating_sub(1)
+        } else {
+            text[line_start..byte].chars().count()
+        };
+        Pos { row, col }
+    }
+
+    fn find_search_match(&self, backwards: bool) -> Option<Pos> {
+        let re = self.search_re.as_ref()?;
+        let (text, line_starts, line_byte_lens) = self.search_text();
+        if line_starts.is_empty() {
+            return None;
+        }
+        let cursor = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        let mut found = None;
+        if backwards {
+            for m in re.find_iter(&text) {
+                let pos = Self::byte_to_search_pos(&text, &line_starts, &line_byte_lens, m.start());
+                if pos < cursor {
+                    found = Some(pos);
+                } else {
+                    break;
+                }
+            }
+            found.or_else(|| {
+                re.find_iter(&text)
+                    .last()
+                    .map(|m| Self::byte_to_search_pos(&text, &line_starts, &line_byte_lens, m.start()))
+            })
+        } else {
+            for m in re.find_iter(&text) {
+                let pos = Self::byte_to_search_pos(&text, &line_starts, &line_byte_lens, m.start());
+                if pos > cursor {
+                    found = Some(pos);
+                    break;
+                }
+            }
+            found.or_else(|| {
+                re.find(&text)
+                    .map(|m| Self::byte_to_search_pos(&text, &line_starts, &line_byte_lens, m.start()))
+            })
+        }
+    }
+
+    fn search_next(&mut self, backwards: bool, count: usize) {
         if self.search_re.is_none() {
             self.status = "no previous search".to_string();
             return;
         }
-        self.search_from_cursor(backwards);
-    }
-
-    fn search_from_cursor(&mut self, backwards: bool) {
-        self.set_curswant = true;
-        let Some(re) = self.search_re.clone() else {
-            return;
-        };
-        let total = self.buffer.line_count();
-        if total == 0 {
-            return;
-        }
-        let start = self.cursor_row;
-        for step in 0..total {
-            let row = if backwards {
-                (start + total - step) % total
-            } else {
-                (start + step) % total
-            };
-            let line = self.buffer.line_string(row);
-            let found = if step == 0 {
-                let cursor_byte = byte_to_char_start(&line, self.cursor_col);
-                if backwards {
-                    re.find_iter(&line)
-                        .filter(|m| m.start() < cursor_byte)
-                        .last()
-                        .map(|m| m.start())
-                } else {
-                    let after = cursor_byte
-                        + line[cursor_byte..]
-                            .chars()
-                            .next()
-                            .map(char::len_utf8)
-                            .unwrap_or(0);
-                    re.find_at(&line, after).map(|m| m.start())
-                }
-            } else if backwards {
-                re.find_iter(&line).last().map(|m| m.start())
-            } else {
-                re.find(&line).map(|m| m.start())
-            };
-            if let Some(byte_idx) = found {
-                let char_col = line[..byte_idx].chars().count();
-                self.set_pcmark();
-                self.cursor_row = row;
-                self.cursor_col = char_col;
-                return;
+        for _ in 0..count.max(1) {
+            if !self.search_from_cursor(backwards) {
+                break;
             }
         }
-        self.status = format!("pattern not found: {}", self.last_search);
+    }
+
+    fn search_from_cursor(&mut self, backwards: bool) -> bool {
+        self.set_curswant = true;
+        let Some(pos) = self.find_search_match(backwards) else {
+            self.status = format!("pattern not found: {}", self.last_search);
+            return false;
+        };
+        self.set_pcmark();
+        self.cursor_row = pos.row;
+        self.cursor_col = pos.col;
+        self.clamp_cursor_col();
+        true
     }
 
     fn rope_lines(rope: &Rope) -> Vec<String> {
@@ -4579,13 +4651,6 @@ fn key_label(key: Key) -> String {
     }
 }
 
-fn byte_to_char_start(line: &str, char_col: usize) -> usize {
-    line.char_indices()
-        .nth(char_col)
-        .map(|(i, _)| i)
-        .unwrap_or(line.len())
-}
-
 fn indent_width(line: &str) -> usize {
     const TAB_WIDTH: usize = 8;
     let mut width = 0usize;
@@ -4863,5 +4928,37 @@ fn order(a: Pos, b: Pos) -> (Pos, Pos) {
         (a, b)
     } else {
         (b, a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn editor_with(text: &str) -> Editor {
+        let mut editor = Editor::new(None).unwrap();
+        editor.buffer.restore_rope(Rope::from_str(text), false);
+        editor.cursor_row = 0;
+        editor.cursor_col = 0;
+        editor
+    }
+
+    #[test]
+    fn search_multiline_highlight() {
+        let mut editor = editor_with("foo\nbar\nbaz\n");
+        editor.last_search = "foo\\nbar".to_string();
+        editor.search_re = Some(
+            regex::RegexBuilder::new("foo\\nbar")
+                .multi_line(true)
+                .build()
+                .unwrap(),
+        );
+        editor.search_highlight = true;
+        assert!(editor.search_from_cursor(false));
+        assert_eq!((editor.cursor_row, editor.cursor_col), (0, 0));
+        let highlights = editor.search_highlights();
+        assert_eq!(highlights[0], vec![(0, 3)]);
+        assert_eq!(highlights[1], vec![(0, 3)]);
+        assert!(highlights[2].is_empty());
     }
 }

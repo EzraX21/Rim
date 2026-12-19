@@ -81,6 +81,7 @@ impl Terminal {
         let block_bounds = editor.visual_block_bounds();
         let line_bounds = editor.visual_line_bounds();
         let char_bounds = editor.visual_bounds();
+        let search_highlights = editor.search_highlights();
 
         for i in 0..v.rows {
             let row = v.top + i;
@@ -88,7 +89,10 @@ impl Terminal {
                 break;
             }
             let text = editor.buffer.line_string(row);
-            let matches = editor.search_matches(row);
+            let matches = search_highlights
+                .get(row)
+                .map(|m| m.as_slice())
+                .unwrap_or(&[]);
             let line_highlight = line_bounds.is_some_and(|(from, to)| row >= from && row <= to);
             let block_highlight = block_bounds.filter(|(top, bottom, _, _)| row >= *top && row <= *bottom);
             let char_highlight = char_bounds.filter(|(from, to)| row >= from.row && row <= to.row);
