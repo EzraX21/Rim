@@ -3594,7 +3594,8 @@ impl Editor {
                         self.search_next(self.search_backwards, 1);
                     }
                 } else {
-                    match regex::RegexBuilder::new(&pattern).multi_line(true).build() {
+                    let rust_pattern = vim_pattern_to_rust(&pattern);
+                    match regex::RegexBuilder::new(&rust_pattern).multi_line(true).build() {
                         Ok(re) => {
                             self.last_search = pattern;
                             self.search_re = Some(re);
@@ -4651,6 +4652,199 @@ fn key_label(key: Key) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum VimMagic {
+    Magic,
+    NoMagic,
+    VeryMagic,
+    VeryNoMagic,
+}
+
+fn vim_brace_to_rust(spec: &str) -> String {
+    if spec.is_empty() {
+        return "*".to_string();
+    }
+    if let Some(rest) = spec.strip_prefix(',') {
+        return format!("{{0,{rest}}}");
+    }
+    format!("{{{spec}}}")
+}
+
+fn vim_pattern_to_rust(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut mode = VimMagic::Magic;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            i += 1;
+            if i >= chars.len() {
+                out.push_str("\\\\");
+                break;
+            }
+            let e = chars[i];
+            match e {
+                '(' => out.push('('),
+                ')' => out.push(')'),
+                '|' => out.push('|'),
+                '+' => out.push('+'),
+                '=' | '?' => out.push('?'),
+                '<' | '>' => out.push_str("\\b"),
+                '{' => {
+                    let mut j = i + 1;
+                    let mut spec = String::new();
+                    while j < chars.len() && chars[j] != '}' {
+                        spec.push(chars[j]);
+                        j += 1;
+                    }
+                    let spec = spec.trim_end_matches('\\').to_string();
+                    if let Some(rest) = spec.strip_prefix('-') {
+                        out.push_str(&vim_brace_to_rust(rest));
+                        out.push('?');
+                    } else {
+                        out.push_str(&vim_brace_to_rust(&spec));
+                    }
+                    i = j.min(chars.len().saturating_sub(1));
+                }
+                '%' => {
+                    let next = chars.get(i + 1).copied();
+                    match next {
+                        Some('(') => {
+                            out.push_str("(?:");
+                            i += 1;
+                        }
+                        Some('d') | Some('x') | Some('o') | Some('u') | Some('U') => {
+                            let kind = next.unwrap();
+                            let mut j = i + 2;
+                            let mut num = String::new();
+                            while j < chars.len() && chars[j].is_ascii_alphanumeric() {
+                                num.push(chars[j]);
+                                j += 1;
+                            }
+                            if kind == 'd' {
+                                if let Ok(code) = num.parse::<u32>() {
+                                    if let Some(c) = char::from_u32(code) {
+                                        out.push_str(&regex::escape(&c.to_string()));
+                                    }
+                                }
+                            } else {
+                                let radix = match kind {
+                                    'x' => 16,
+                                    'o' => 8,
+                                    'u' | 'U' => 16,
+                                    _ => 16,
+                                };
+                                if let Ok(code) = u32::from_str_radix(&num, radix) {
+                                    if let Some(c) = char::from_u32(code) {
+                                        out.push_str(&regex::escape(&c.to_string()));
+                                    }
+                                }
+                            }
+                            i = j.saturating_sub(1);
+                        }
+                        _ => out.push('%'),
+                    }
+                }
+                '_' => {
+                    let next = chars.get(i + 1).copied();
+                    match next {
+                        Some('.') => {
+                            out.push_str("(?s:.)");
+                            i += 1;
+                        }
+                        Some('s') | Some('S') | Some('d') | Some('D') | Some('w') | Some('W') => {
+                            out.push_str("(?s:");
+                            out.push('\\');
+                            out.push(next.unwrap());
+                            out.push(')');
+                            i += 1;
+                        }
+                        _ => out.push('_'),
+                    }
+                }
+                'c' => out.push_str("(?i)"),
+                'C' => out.push_str("(?-i)"),
+                'v' => mode = VimMagic::VeryMagic,
+                'm' => mode = VimMagic::Magic,
+                'M' => mode = VimMagic::NoMagic,
+                'V' => mode = VimMagic::VeryNoMagic,
+                'a' => out.push_str("[A-Za-z]"),
+                'A' => out.push_str("[^A-Za-z]"),
+                'l' => out.push_str("[a-z]"),
+                'L' => out.push_str("[^a-z]"),
+                'u' => out.push_str("[A-Z]"),
+                'U' => out.push_str("[^A-Z]"),
+                'x' => out.push_str("[0-9A-Fa-f]"),
+                'X' => out.push_str("[^0-9A-Fa-f]"),
+                'o' => out.push_str("[0-7]"),
+                'O' => out.push_str("[^0-7]"),
+                'h' => out.push_str("[A-Za-z_]"),
+                'H' => out.push_str("[^A-Za-z_]"),
+                'i' => out.push_str("[A-Za-z0-9_]"),
+                'I' => out.push_str("[A-Za-z_]"),
+                'k' => out.push_str("[A-Za-z0-9_]"),
+                'K' => out.push_str("[A-Za-z_]"),
+                'e' => out.push_str("\\x1b"),
+                'b' => out.push_str("\\x08"),
+                'd' => out.push_str("[0-9]"),
+                'D' => out.push_str("[^0-9]"),
+                's' | 'S' | 'w' | 'W' | 't' | 'r' | 'n' => {
+                    out.push('\\');
+                    out.push(e);
+                }
+                '1'..='9' => {
+                    out.push('\\');
+                    out.push(e);
+                }
+                '.' | '*' | '[' | ']' | '^' | '$' | '\\' | '/' | '~' => {
+                    if matches!(mode, VimMagic::VeryNoMagic) {
+                        out.push_str(&regex::escape(&e.to_string()));
+                    } else {
+                        out.push('\\');
+                        out.push(e);
+                    }
+                }
+                _ => {
+                    if matches!(mode, VimMagic::VeryNoMagic) {
+                        out.push_str(&regex::escape(&e.to_string()));
+                    } else if "+?(){}|".contains(e) && matches!(mode, VimMagic::VeryMagic) {
+                        out.push('\\');
+                        out.push(e);
+                    } else {
+                        out.push_str(&regex::escape(&e.to_string()));
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        let literal_magic = matches!(mode, VimMagic::Magic | VimMagic::VeryMagic);
+        match c {
+            '+' | '?' | '(' | ')' | '|' | '{' | '}' | '~' => {
+                if matches!(mode, VimMagic::VeryMagic) {
+                    out.push(c);
+                } else {
+                    out.push('\\');
+                    out.push(c);
+                }
+            }
+            '.' | '*' | '[' | '^' | '$' => {
+                if literal_magic {
+                    out.push(c);
+                } else {
+                    out.push('\\');
+                    out.push(c);
+                }
+            }
+            ']' => out.push(']'),
+            _ => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
 fn indent_width(line: &str) -> usize {
     const TAB_WIDTH: usize = 8;
     let mut width = 0usize;
@@ -4941,6 +5135,19 @@ mod tests {
         editor.cursor_row = 0;
         editor.cursor_col = 0;
         editor
+    }
+
+    #[test]
+    fn vim_pattern_translation() {
+        assert_eq!(vim_pattern_to_rust("foo\\|bar"), "foo|bar");
+        assert_eq!(vim_pattern_to_rust("a\\+"), "a+");
+        assert_eq!(vim_pattern_to_rust("a+b"), "a\\+b");
+        assert_eq!(vim_pattern_to_rust("\\(abc\\)\\1"), "(abc)\\1");
+        assert_eq!(vim_pattern_to_rust("a\\{2,3}"), "a{2,3}");
+        assert_eq!(vim_pattern_to_rust("\\<foo\\>"), "\\bfoo\\b");
+        assert_eq!(vim_pattern_to_rust("\\va+b"), "a+b");
+        assert_eq!(vim_pattern_to_rust("\\Va.b"), "a\\.b");
+        assert_eq!(vim_pattern_to_rust("\\d"), "[0-9]");
     }
 
     #[test]
