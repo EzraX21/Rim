@@ -6,7 +6,7 @@ use std::rc::Rc;
 use ropey::Rope;
 
 use crate::buffer::{Buffer, LineAdjust};
-use crate::history::History;
+use crate::history::{History, VisualMarks};
 use crate::input::{self, Key};
 use crate::plugin::PluginHost;
 use crate::ui;
@@ -196,6 +196,14 @@ pub struct Editor {
     op_g_pending: Option<(Operator, usize, usize, usize)>,
     mark_op_req: Option<MarkOpReq>,
     marks: std::collections::HashMap<char, Pos>,
+    op_start: Option<Pos>,
+    op_end: Option<Pos>,
+    visual_start: Option<Pos>,
+    visual_end: Option<Pos>,
+    visual_mode: Option<char>,
+    insert_start: Option<Pos>,
+    insert_block_end: Option<Pos>,
+    block_insert_extend: bool,
     last_jump: Option<Pos>,
     pcmark_prev: Option<Pos>,
     jumplist: Vec<Pos>,
@@ -281,6 +289,14 @@ impl Editor {
             op_g_pending: None,
             mark_op_req: None,
             marks: std::collections::HashMap::new(),
+            op_start: None,
+            op_end: None,
+            visual_start: None,
+            visual_end: None,
+            visual_mode: None,
+            insert_start: None,
+            insert_block_end: None,
+            block_insert_extend: false,
             last_jump: None,
             pcmark_prev: None,
             jumplist: Vec::new(),
@@ -288,6 +304,11 @@ impl Editor {
         };
         editor.cursor_col = editor.first_non_blank();
         editor.curswant = editor.cursor_vcol();
+        let last = editor.buffer.line_count().saturating_sub(1);
+        if last > 0 || editor.line_len_at(0) > 0 {
+            editor.op_start = Some(Pos { row: 0, col: 0 });
+            editor.op_end = Some(Pos { row: last, col: 0 });
+        }
         Ok(editor)
     }
 
@@ -333,7 +354,7 @@ impl Editor {
                         let oap_start = if landed <= start { landed } else { start };
                         self.cursor_row = oap_start.row;
                         self.cursor_col = oap_start.col;
-                        self.apply_linewise(op, 0, start.row + 1, self.curswant);
+                        self.apply_linewise(op, 0, start.row + 1, self.curswant, oap_start);
                     }
                     _ => {}
                 }
@@ -492,6 +513,7 @@ impl Editor {
         }
         match key {
             Key::Esc | Key::Ctrl('v') => {
+                self.save_visual_marks();
                 self.mode = Mode::Normal;
                 self.visual_anchor = None;
             }
@@ -534,6 +556,7 @@ impl Editor {
     }
 
     fn visual_block_put(&mut self) {
+        self.save_visual_marks();
         let Some((top, _bottom, left, _right)) = self.visual_block_bounds() else {
             self.mode = Mode::Normal;
             return;
@@ -546,7 +569,7 @@ impl Editor {
         };
         self.visual_anchor = None;
         self.mode = Mode::Normal;
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        self.snapshot();
         for (i, text) in lines.iter().enumerate() {
             let row = top + i;
             if row >= self.buffer.line_count() {
@@ -554,10 +577,20 @@ impl Editor {
             }
             self.buffer.insert_str(row, left, text);
         }
+        let last_row = (top + lines.len().saturating_sub(1)).min(self.buffer.line_count().saturating_sub(1));
+        let last_len = lines.last().map(|t| t.chars().count()).unwrap_or(0);
+        self.set_op_marks(
+            Pos { row: top, col: left },
+            Pos {
+                row: last_row,
+                col: left + last_len.saturating_sub(1),
+            },
+        );
         self.history.seal();
     }
 
     fn visual_block_insert(&mut self, before: bool) {
+        self.save_visual_marks();
         let Some((top, bottom, left, right)) = self.visual_block_bounds() else {
             self.mode = Mode::Normal;
             return;
@@ -570,9 +603,15 @@ impl Editor {
         let vcol = if before { start_vcol } else { end_vcol + 1 };
         self.visual_anchor = None;
         self.mode = Mode::Insert;
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        self.snapshot();
         self.cursor_row = top;
         self.cursor_col = col.min(self.line_len());
+        self.insert_start = Some(Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        });
+        self.insert_block_end = None;
+        self.block_insert_extend = true;
         self.block_insert_rows = Some(BlockInsertState {
             top,
             bottom,
@@ -636,10 +675,23 @@ impl Editor {
     }
 
     fn visual_block_operator(&mut self, op: Operator) {
+        self.save_visual_marks();
         let Some((top, bottom, start_vcol, end_vcol)) = self.visual_block_vcols() else {
             self.mode = Mode::Normal;
             return;
         };
+        let (lo, hi) = self
+            .visual_anchor
+            .map(|a| {
+                order(
+                    a,
+                    Pos {
+                        row: self.cursor_row,
+                        col: self.cursor_col,
+                    },
+                )
+            })
+            .unwrap_or((Pos { row: top, col: 0 }, Pos { row: bottom, col: 0 }));
         self.visual_anchor = None;
         self.mode = Mode::Normal;
         self.record_visual_capture(op);
@@ -661,9 +713,11 @@ impl Editor {
                 self.clamp_cursor_col();
                 self.status = "yanked".to_string();
                 self.set_curswant = true;
+                self.set_op_marks(lo, hi);
             }
             Operator::Delete | Operator::Change => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
+                self.set_op_marks(lo, Pos { row: hi.row, col: lo.col });
                 let mut removed = Vec::new();
                 let mut cursor_col = block_col;
                 for row in top..=bottom {
@@ -696,6 +750,12 @@ impl Editor {
                     self.mode = Mode::Insert;
                     self.autoindent = false;
                     self.insert_keys = Some(Vec::new());
+                    self.insert_start = Some(Pos {
+                        row: self.cursor_row,
+                        col: self.cursor_col,
+                    });
+                    self.insert_block_end = None;
+                    self.block_insert_extend = false;
                     self.block_insert_rows = Some(BlockInsertState {
                         top,
                         bottom,
@@ -711,7 +771,7 @@ impl Editor {
                 }
             }
             Operator::ToggleCase | Operator::Upper | Operator::Lower => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 for row in top..=bottom {
                     let chars: Vec<char> = self.buffer.line(row).chars().collect();
                     let bd = block_prep(&chars, start_vcol, end_vcol, false, false);
@@ -728,11 +788,12 @@ impl Editor {
                 self.cursor_col = block_col;
                 self.clamp_cursor_col();
                 self.set_curswant = true;
+                self.set_op_marks(lo, hi);
                 self.history.seal();
             }
             Operator::Indent | Operator::Dedent => {
                 let left = op == Operator::Dedent;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 for row in top..=bottom {
                     let chars: Vec<char> = self.buffer.line(row).chars().collect();
                     if chars.is_empty() {
@@ -752,23 +813,39 @@ impl Editor {
                 self.cursor_col = block_col;
                 self.clamp_cursor_col();
                 self.set_curswant = true;
+                let end_col = self.line_len_at(bottom).saturating_sub(1);
+                self.set_op_marks(lo, Pos { row: bottom, col: end_col });
                 self.history.seal();
             }
         }
     }
 
     fn visual_block_tail_operator(&mut self, change: bool) {
+        self.save_visual_marks();
         let Some((top, bottom, start_vcol, _end_vcol)) = self.visual_block_vcols() else {
             self.mode = Mode::Normal;
             return;
         };
+        let (lo, hi) = self
+            .visual_anchor
+            .map(|a| {
+                order(
+                    a,
+                    Pos {
+                        row: self.cursor_row,
+                        col: self.cursor_col,
+                    },
+                )
+            })
+            .unwrap_or((Pos { row: top, col: 0 }, Pos { row: bottom, col: 0 }));
         self.visual_anchor = None;
         self.mode = Mode::Normal;
         let op = if change { Operator::Change } else { Operator::Delete };
         self.record_visual_capture(op);
         let top_line: Vec<char> = self.buffer.line(top).chars().collect();
         let left_col = coladvance_chars(&top_line, start_vcol, true);
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        self.snapshot();
+        self.set_op_marks(lo, Pos { row: hi.row, col: lo.col });
         let mut removed = Vec::new();
         for row in top..=bottom {
             let chars: Vec<char> = self.buffer.line(row).chars().collect();
@@ -790,6 +867,12 @@ impl Editor {
             self.mode = Mode::Insert;
             self.autoindent = false;
             self.insert_keys = Some(Vec::new());
+            self.insert_start = Some(Pos {
+                row: self.cursor_row,
+                col: self.cursor_col,
+            });
+            self.insert_block_end = None;
+            self.block_insert_extend = false;
             self.block_insert_rows = Some(BlockInsertState {
                 top,
                 bottom,
@@ -838,6 +921,7 @@ impl Editor {
         }
         match key {
             Key::Esc | Key::Char('V') => {
+                self.save_visual_marks();
                 self.mode = Mode::Normal;
                 self.visual_anchor = None;
             }
@@ -876,6 +960,7 @@ impl Editor {
     }
 
     fn visual_line_operator(&mut self, op: Operator) {
+        self.save_visual_marks();
         let Some(anchor) = self.visual_anchor.take() else {
             self.mode = Mode::Normal;
             return;
@@ -888,18 +973,15 @@ impl Editor {
         self.mode = Mode::Normal;
         let target = self.curswant;
         self.record_visual_capture(op);
-        if matches!(
+        self.cursor_row = from.row;
+        self.cursor_col = 0;
+        self.apply_linewise(
             op,
-            Operator::ToggleCase
-                | Operator::Upper
-                | Operator::Lower
-                | Operator::Delete
-                | Operator::Yank
-        ) {
-            self.cursor_row = from.row;
-            self.cursor_col = 0;
-        }
-        self.apply_linewise(op, from.row, to.row - from.row + 1, target);
+            from.row,
+            to.row - from.row + 1,
+            target,
+            Pos { row: from.row, col: 0 },
+        );
     }
 
     pub fn visual_line_bounds(&self) -> Option<(usize, usize)> {
@@ -924,6 +1006,7 @@ impl Editor {
         }
         match key {
             Key::Esc | Key::Char('v') => {
+                self.save_visual_marks();
                 self.mode = Mode::Normal;
                 self.visual_anchor = None;
             }
@@ -1051,6 +1134,7 @@ impl Editor {
     }
 
     fn visual_operator(&mut self, op: Operator) {
+        self.save_visual_marks();
         let Some(anchor) = self.visual_anchor.take() else {
             self.mode = Mode::Normal;
             return;
@@ -1081,6 +1165,7 @@ impl Editor {
     }
 
     fn visual_char_line_delete(&mut self) {
+        self.save_visual_marks();
         let Some(anchor) = self.visual_anchor.take() else {
             self.mode = Mode::Normal;
             return;
@@ -1095,7 +1180,13 @@ impl Editor {
         self.record_visual_capture(Operator::Delete);
         self.cursor_row = from.row;
         self.cursor_col = cursor.col;
-        self.apply_linewise(Operator::Delete, from.row, to.row - from.row + 1, target);
+        self.apply_linewise(
+            Operator::Delete,
+            from.row,
+            to.row - from.row + 1,
+            target,
+            from,
+        );
     }
 
     fn record_visual_capture(&mut self, op: Operator) {
@@ -1374,7 +1465,7 @@ impl Editor {
             Key::Char('o') => {
                 self.insert_entry = Some(Key::Char('o'));
                 self.insert_repeat = count.unwrap_or(1);
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 self.buffer.split_line(self.cursor_row, self.line_len());
                 self.cursor_row += 1;
                 self.cursor_col = 0;
@@ -1383,7 +1474,7 @@ impl Editor {
             Key::Char('O') => {
                 self.insert_entry = Some(Key::Char('O'));
                 self.insert_repeat = count.unwrap_or(1);
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 self.buffer.insert_lines(self.cursor_row, &[String::new()]);
                 self.cursor_col = 0;
                 self.enter_insert();
@@ -1574,7 +1665,16 @@ impl Editor {
             {
                 self.cursor_col = self.first_non_blank();
             }
-            self.apply_linewise(op, self.cursor_row, line_count, old_col);
+            self.apply_linewise(
+                op,
+                self.cursor_row,
+                line_count,
+                old_col,
+                Pos {
+                    row: self.cursor_row,
+                    col: self.cursor_col,
+                },
+            );
             self.record_op(op, key, effective);
             return;
         }
@@ -1604,7 +1704,7 @@ impl Editor {
             }
             let target_row = (start.row + effective - 1).min(last);
             let line_count = target_row - start.row + 1;
-            self.apply_linewise(op, start.row, line_count, old_col);
+            self.apply_linewise(op, start.row, line_count, old_col, start);
             self.record_op(op, key, effective);
             return;
         }
@@ -1661,7 +1761,7 @@ impl Editor {
             };
             self.cursor_row = oap_start.row;
             self.cursor_col = oap_start.col;
-            self.apply_linewise(op, from, to - from + 1, old_col);
+            self.apply_linewise(op, from, to - from + 1, old_col, oap_start);
             self.record_op(op, key, effective);
             return;
         }
@@ -1788,6 +1888,12 @@ impl Editor {
             for pos in &mut self.jumplist {
                 pos.row = adj.adjust(pos.row);
             }
+            if let Some(pos) = &mut self.visual_start {
+                pos.row = adj.adjust(pos.row);
+            }
+            if let Some(pos) = &mut self.visual_end {
+                pos.row = adj.adjust(pos.row);
+            }
         }
     }
 
@@ -1902,8 +2008,232 @@ impl Editor {
             self.marks.get(&ch).copied()
         } else if matches!(ch, '\'' | '`') {
             self.last_jump
+        } else if ch == '[' {
+            self.op_start
+        } else if ch == ']' {
+            self.op_end
+        } else if matches!(ch, '<' | '>') {
+            self.resolve_visual_mark(ch)
         } else {
             None
+        }
+    }
+
+    fn resolve_visual_mark(&self, ch: char) -> Option<Pos> {
+        let start = self.visual_start?;
+        let end = self.visual_end?;
+        let (lo, hi) = order(start, end);
+        if self.visual_mode == Some('V') {
+            if ch == '<' {
+                Some(Pos { row: lo.row, col: 0 })
+            } else {
+                Some(Pos {
+                    row: hi.row,
+                    col: MAXCOL,
+                })
+            }
+        } else if ch == '<' {
+            Some(lo)
+        } else {
+            Some(hi)
+        }
+    }
+
+    fn set_op_marks(&mut self, start: Pos, end: Pos) {
+        self.op_start = Some(start);
+        self.op_end = Some(end);
+    }
+
+    fn dec_mark_pos(&self, pos: Pos) -> Pos {
+        if pos.col == MAXCOL {
+            return Pos {
+                row: pos.row,
+                col: self.line_len_at(pos.row).saturating_sub(1),
+            };
+        }
+        if pos.col > 0 {
+            Pos {
+                row: pos.row,
+                col: pos.col - 1,
+            }
+        } else if pos.row > 0 {
+            let row = pos.row - 1;
+            Pos {
+                row,
+                col: self.line_len_at(row),
+            }
+        } else {
+            pos
+        }
+    }
+
+    fn decl_mark_pos(&self, pos: Pos) -> Pos {
+        let moved = pos.col == 0 && pos.row > 0;
+        let p = self.dec_mark_pos(pos);
+        if moved && p.col > 0 {
+            self.dec_mark_pos(p)
+        } else {
+            p
+        }
+    }
+
+    fn op_marks_after_change(&mut self, old: &[String], new: &[String]) {
+        let mut prefix = 0;
+        while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < old.len() - prefix
+            && suffix < new.len() - prefix
+            && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let oldsize = old.len() - prefix - suffix;
+        let newsize = new.len() - prefix - suffix;
+        let top = prefix;
+        let mut start = old.len() as isize;
+        let mut end = 0isize;
+        if oldsize != newsize {
+            let boundary = (top + oldsize) as isize;
+            let delta = newsize as isize - oldsize as isize;
+            if start > boundary {
+                start += delta;
+            }
+            if end > boundary {
+                end += delta;
+            }
+        }
+        start = start.min((top + 1) as isize);
+        if newsize == 0 && (top + 1) as isize > end {
+            end = (top + 1) as isize;
+        } else if (top + newsize) as isize > end {
+            end = (top + newsize) as isize;
+        }
+        let target_len = new.len() as isize;
+        start = start.min(target_len).max(1);
+        end = end.min(target_len).max(1);
+        self.op_start = Some(Pos {
+            row: (start - 1) as usize,
+            col: 0,
+        });
+        self.op_end = Some(Pos {
+            row: (end - 1) as usize,
+            col: 0,
+        });
+    }
+
+    fn set_visual_marks(&mut self, start: Pos, end: Pos, mode: char) {
+        self.visual_start = Some(start);
+        self.visual_end = Some(end);
+        self.visual_mode = Some(mode);
+    }
+
+    fn apply_visual_marks_opt(&mut self, visual: Option<VisualMarks>) {
+        match visual {
+            Some(v) => self.set_visual_marks(v.start, v.end, v.mode),
+            None => {
+                self.visual_start = None;
+                self.visual_end = None;
+                self.visual_mode = None;
+            }
+        }
+    }
+
+    fn visual_marks(&self) -> Option<VisualMarks> {
+        Some(VisualMarks {
+            start: self.visual_start?,
+            end: self.visual_end?,
+            mode: self.visual_mode?,
+        })
+    }
+
+    fn snapshot(&mut self) {
+        let visual = self.visual_marks();
+        self.history.snapshot(
+            &self.buffer,
+            self.cursor_row,
+            self.cursor_col,
+            &self.marks,
+            visual,
+        );
+    }
+
+    fn save_visual_marks(&mut self) {
+        let Some(anchor) = self.visual_anchor else {
+            return;
+        };
+        let cursor = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
+        let mode = match self.mode {
+            Mode::Visual => 'v',
+            Mode::VisualLine => 'V',
+            Mode::VisualBlock => '\x16',
+            _ => return,
+        };
+        self.set_visual_marks(anchor, cursor, mode);
+    }
+
+    fn adjust_join_cols(&mut self, joined_row: usize, target_row: usize, col_amount: isize, spaces_removed: isize) {
+        let adjust = |pos: &mut Pos| {
+            if pos.row == joined_row {
+                pos.row = target_row;
+                let col = pos.col as isize;
+                if col_amount < 0 && col <= -col_amount {
+                    pos.col = 0;
+                } else if col < spaces_removed {
+                    pos.col = (col_amount + spaces_removed).max(0) as usize;
+                } else {
+                    pos.col = (col + col_amount).max(0) as usize;
+                }
+            }
+        };
+        for pos in self.marks.values_mut() {
+            adjust(pos);
+        }
+        if let Some(pos) = &mut self.last_jump {
+            adjust(pos);
+        }
+        if let Some(pos) = &mut self.pcmark_prev {
+            adjust(pos);
+        }
+        for pos in &mut self.jumplist {
+            adjust(pos);
+        }
+        if let Some(pos) = &mut self.visual_start {
+            adjust(pos);
+        }
+        if let Some(pos) = &mut self.visual_end {
+            adjust(pos);
+        }
+    }
+
+    fn adjust_join_rows_cols(&mut self, first_row: usize, last_row: usize, target_row: usize, col_amount: isize) {
+        let adjust = |pos: &mut Pos| {
+            if pos.row >= first_row && pos.row <= last_row {
+                pos.row = target_row;
+                pos.col = (pos.col as isize + col_amount).max(0) as usize;
+            }
+        };
+        for pos in self.marks.values_mut() {
+            adjust(pos);
+        }
+        if let Some(pos) = &mut self.last_jump {
+            adjust(pos);
+        }
+        if let Some(pos) = &mut self.pcmark_prev {
+            adjust(pos);
+        }
+        for pos in &mut self.jumplist {
+            adjust(pos);
+        }
+        if let Some(pos) = &mut self.visual_start {
+            adjust(pos);
+        }
+        if let Some(pos) = &mut self.visual_end {
+            adjust(pos);
         }
     }
 
@@ -1948,7 +2278,7 @@ impl Editor {
                 self.cursor_col = start.col;
                 self.clamp_cursor_col();
             }
-            self.apply_linewise(req.op, from, lines, req.old_col);
+            self.apply_linewise(req.op, from, lines, req.old_col, req.start.min(dest));
         } else {
             let col = target.col.min(self.line_len_at(row).saturating_sub(1));
             let end = Pos { row, col };
@@ -2085,9 +2415,15 @@ impl Editor {
         {
             match op {
                 Operator::Change => {
-                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                    self.snapshot();
                     self.cursor_row = start.row;
                     self.cursor_col = start.col;
+                    self.insert_start = Some(Pos {
+                        row: self.cursor_row,
+                        col: self.cursor_col,
+                    });
+                    self.insert_block_end = None;
+                    self.block_insert_extend = false;
                     self.mode = Mode::Insert;
                     self.autoindent = false;
                     self.insert_keys = Some(Vec::new());
@@ -2113,7 +2449,7 @@ impl Editor {
             if hi.col == 0 && hi.row > lo.row {
                 hi.row -= 1;
                 if self.in_indent(lo) {
-                    self.apply_linewise(op, lo.row, hi.row - lo.row + 1, old_col);
+                    self.apply_linewise(op, lo.row, hi.row - lo.row + 1, old_col, lo);
                     self.record_op(op, key, count);
                     return;
                 }
@@ -2134,7 +2470,7 @@ impl Editor {
             } else {
                 old_col
             };
-            self.apply_linewise(op, lo.row, hi.row - lo.row + 1, target);
+            self.apply_linewise(op, lo.row, hi.row - lo.row + 1, target, lo);
             self.record_op(op, key, count);
             return;
         }
@@ -2145,7 +2481,7 @@ impl Editor {
                 col += 1;
             }
             if col >= chars.len() && self.in_indent(lo) {
-                self.apply_linewise(op, lo.row, hi.row - lo.row + 1, old_col);
+                self.apply_linewise(op, lo.row, hi.row - lo.row + 1, old_col, lo);
                 self.record_op(op, key, count);
                 return;
             }
@@ -2182,7 +2518,7 @@ impl Editor {
                 self.cursor_row = lo.row;
                 self.cursor_col = 0;
             }
-            self.apply_linewise(req.op, lo.row, hi.row - lo.row + 1, target);
+            self.apply_linewise(req.op, lo.row, hi.row - lo.row + 1, target, lo);
             self.record_text_obj(req, obj);
             return;
         }
@@ -3116,18 +3452,34 @@ impl Editor {
         if self.cursor_row + 1 >= self.buffer.line_count() {
             return;
         }
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        self.snapshot();
+        let row = self.cursor_row;
+        let first_len = self.line_len_at(row);
         let col = self.cursor_col;
         let mut joined = count.saturating_sub(1).max(1);
         while joined > 0 && self.cursor_row + 1 < self.buffer.line_count() {
             let next = self.buffer.line(self.cursor_row + 1).to_string();
             let next = next.trim_start().to_string();
-            self.buffer.insert_str(self.cursor_row, self.line_len(), &next);
+            let cur_len = self.line_len();
+            self.buffer.insert_str(self.cursor_row, cur_len, &next);
             self.buffer.delete_line(self.cursor_row + 1);
+            self.adjust_join_cols(
+                self.cursor_row + 1,
+                self.cursor_row,
+                cur_len as isize,
+                0,
+            );
             joined -= 1;
         }
         self.cursor_col = col;
         self.clamp_cursor_col();
+        self.set_op_marks(
+            Pos { row, col: first_len },
+            Pos {
+                row,
+                col: self.line_len_at(row),
+            },
+        );
         self.set_curswant = true;
         self.history.seal();
     }
@@ -3135,7 +3487,7 @@ impl Editor {
     fn shift_lines(&mut self, indent: bool, start_row: usize, count: usize, target_vcol: usize) {
         const SHIFT: usize = 8;
         self.set_curswant = true;
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        self.snapshot();
         let last = (start_row + count).min(self.buffer.line_count());
         let mut row = start_row;
         while row < last {
@@ -3170,14 +3522,26 @@ impl Editor {
         }
     }
 
-    fn apply_linewise(&mut self, op: Operator, start_row: usize, count: usize, target_vcol: usize) {
+    fn apply_linewise(
+        &mut self,
+        op: Operator,
+        start_row: usize,
+        count: usize,
+        target_vcol: usize,
+        oap_start: Pos,
+    ) {
         self.set_curswant = true;
         if matches!(op, Operator::Indent | Operator::Dedent) {
             self.shift_lines(op == Operator::Indent, start_row, count, target_vcol);
+            let end_row = (start_row + count)
+                .saturating_sub(1)
+                .min(self.buffer.line_count().saturating_sub(1));
+            let end_col = self.line_len_at(end_row).saturating_sub(1);
+            self.set_op_marks(oap_start, Pos { row: end_row, col: end_col });
             return;
         }
         if matches!(op, Operator::ToggleCase | Operator::Upper | Operator::Lower) {
-            self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+            self.snapshot();
             let last = (start_row + count).min(self.buffer.line_count());
             let mut row = start_row;
             while row < last {
@@ -3188,6 +3552,12 @@ impl Editor {
                 row += 1;
             }
             self.cursor_row = start_row.min(self.buffer.line_count().saturating_sub(1));
+            let end_row = last.saturating_sub(1).max(start_row);
+            let end_col = self.line_len_at(end_row).saturating_sub(1);
+            self.set_op_marks(
+                Pos { row: start_row, col: 0 },
+                Pos { row: end_row, col: end_col },
+            );
             self.history.seal();
             return;
         }
@@ -3203,9 +3573,17 @@ impl Editor {
                 }
                 self.store_register(Register::Linewise(lines));
                 self.status = "yanked".to_string();
+                let end_row = (start_row + count)
+                    .saturating_sub(1)
+                    .min(self.buffer.line_count().saturating_sub(1));
+                self.set_op_marks(
+                    Pos { row: start_row, col: 0 },
+                    Pos { row: end_row, col: MAXCOL },
+                );
             }
             Operator::Delete => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
+                self.set_op_marks(oap_start, oap_start);
                 let mut removed = Vec::with_capacity(count);
                 for _ in 0..count {
                     if self.buffer.line_count() <= 1 {
@@ -3222,7 +3600,7 @@ impl Editor {
                 self.history.seal();
             }
             Operator::Change => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 let prefix: String = self
                     .buffer
                     .line(start_row)
@@ -3249,6 +3627,12 @@ impl Editor {
                 }
                 self.cursor_row = start_row;
                 self.cursor_col = prefix.chars().count();
+                self.insert_start = Some(Pos {
+                    row: self.cursor_row,
+                    col: self.cursor_col,
+                });
+                self.insert_block_end = None;
+                self.block_insert_extend = false;
                 self.mode = Mode::Insert;
                 self.autoindent = true;
                 self.insert_keys = Some(Vec::new());
@@ -3274,15 +3658,29 @@ impl Editor {
             } else {
                 to.row - from.row + 1
             };
-            self.apply_linewise(op, from.row, line_count, target_vcol);
+            let line_end_row = (from.row + line_count)
+                .saturating_sub(1)
+                .min(self.buffer.line_count().saturating_sub(1));
+            self.apply_linewise(op, from.row, line_count, target_vcol, from);
+            let end_col = self.line_len_at(line_end_row).saturating_sub(1);
+            if let Some(end_pos) = &mut self.op_end {
+                end_pos.row = line_end_row;
+                end_pos.col = end_col;
+            }
             return;
         }
         if matches!(op, Operator::ToggleCase | Operator::Upper | Operator::Lower) {
-            self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+            self.snapshot();
+            let case_end = if inclusive_end {
+                to
+            } else {
+                self.dec_mark_pos(to)
+            };
             self.case_change_range(op, from, to, inclusive_end);
             self.cursor_row = from.row;
             self.cursor_col = from.col;
             self.clamp_cursor_col();
+            self.set_op_marks(from, case_end);
             self.history.seal();
             return;
         }
@@ -3294,9 +3692,15 @@ impl Editor {
                     self.status = "yanked".to_string();
                 }
                 Operator::Change => {
-                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                    self.snapshot();
                     self.cursor_row = from.row;
                     self.cursor_col = from.col;
+                    self.insert_start = Some(Pos {
+                        row: self.cursor_row,
+                        col: self.cursor_col,
+                    });
+                    self.insert_block_end = None;
+                    self.block_insert_extend = false;
                     self.mode = Mode::Insert;
                     self.autoindent = false;
                     self.insert_keys = Some(Vec::new());
@@ -3310,10 +3714,17 @@ impl Editor {
             Operator::Yank => {
                 self.store_register(Register::Charwise(text));
                 self.status = "yanked".to_string();
+                let end_pos = if inclusive_end {
+                    to
+                } else {
+                    self.decl_mark_pos(to)
+                };
+                self.set_op_marks(from, end_pos);
             }
             Operator::Delete => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 self.store_register(Register::Charwise(text));
+                self.set_op_marks(from, from);
                 self.delete_range(from, to, inclusive_end);
                 self.cursor_row = from.row;
                 self.cursor_col = from.col;
@@ -3321,11 +3732,17 @@ impl Editor {
                 self.history.seal();
             }
             Operator::Change => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 self.store_register(Register::Charwise(text));
                 self.delete_range(from, to, inclusive_end);
                 self.cursor_row = from.row;
                 self.cursor_col = from.col;
+                self.insert_start = Some(Pos {
+                    row: self.cursor_row,
+                    col: self.cursor_col,
+                });
+                self.insert_block_end = None;
+                self.block_insert_extend = false;
                 self.mode = Mode::Insert;
                 self.autoindent = false;
                 self.insert_keys = Some(Vec::new());
@@ -3395,6 +3812,8 @@ impl Editor {
             to.col.min(last_chars.len())
         };
         let suffix: String = last_chars[suffix_start..].iter().collect();
+        let prefix_len = prefix.chars().count() as isize;
+        self.adjust_join_rows_cols(from.row + 1, to.row, from.row, prefix_len);
         let remove_count = to.row - from.row;
         for _ in 0..remove_count {
             self.buffer.delete_line(from.row);
@@ -3422,11 +3841,19 @@ impl Editor {
                 continue;
             }
             let at = coladvance_chars(&chars, state.vcol, true);
-            if state.pad && width < state.vcol {
+            let inserted = if state.pad && width < state.vcol {
                 let pad = " ".repeat(state.vcol - width);
-                self.buffer.insert_str(row, at, &format!("{pad}{text}"));
+                format!("{pad}{text}")
             } else {
-                self.buffer.insert_str(row, at, &text);
+                text.clone()
+            };
+            self.buffer.insert_str(row, at, &inserted);
+            if self.block_insert_extend {
+                let len = inserted.chars().count();
+                self.insert_block_end = Some(Pos {
+                    row,
+                    col: at + len,
+                });
             }
         }
     }
@@ -3461,6 +3888,14 @@ impl Editor {
                 }
                 self.cursor_col = 0;
             }
+            let insert_end = self.insert_block_end.take().unwrap_or(Pos {
+                row: self.cursor_row,
+                col: self.cursor_col,
+            });
+            if let Some(start) = self.insert_start.take() {
+                self.set_op_marks(start, insert_end);
+            }
+            self.block_insert_extend = false;
             self.history.seal();
             self.mode = Mode::Normal;
             if let Some(col) = block_cursor {
@@ -3516,29 +3951,29 @@ impl Editor {
             Key::Ctrl('u') => self.undo(),
             Key::Char(ch) => {
                 self.autoindent = false;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 self.insert_char(ch);
             }
             Key::Enter => {
                 self.autoindent = false;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 self.newline();
             }
             Key::Backspace => {
                 if self.autoindent {
-                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                    self.snapshot();
                     let row = self.cursor_row;
                     if row < self.buffer.line_count() {
                         self.buffer.set_line(row, String::new());
                     }
                     self.cursor_col = 0;
                 } else {
-                    self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                    self.snapshot();
                     self.backspace();
                 }
             }
             Key::Delete => {
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 self.delete_forward();
             }
             Key::Left => self.move_left(),
@@ -3549,7 +3984,7 @@ impl Editor {
             Key::End => self.cursor_col = self.line_len(),
             Key::Tab => {
                 self.autoindent = false;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 self.insert_char('\t');
             }
             _ => {}
@@ -3691,7 +4126,7 @@ impl Editor {
             }
             Key::Char('o') => {
                 self.insert_repeat = count;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 self.buffer.split_line(self.cursor_row, self.line_len());
                 self.cursor_row += 1;
                 self.cursor_col = 0;
@@ -3699,7 +4134,7 @@ impl Editor {
             }
             Key::Char('O') => {
                 self.insert_repeat = count;
-                self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+                self.snapshot();
                 self.buffer.insert_lines(self.cursor_row, &[String::new()]);
                 self.cursor_col = 0;
                 self.enter_insert();
@@ -3716,7 +4151,13 @@ impl Editor {
     }
 
     fn enter_insert(&mut self) {
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        self.snapshot();
+        self.insert_start = Some(Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        });
+        self.insert_block_end = None;
+        self.block_insert_extend = false;
         self.mode = Mode::Insert;
         self.insert_keys = Some(Vec::new());
     }
@@ -3766,13 +4207,24 @@ impl Editor {
         if len == 0 {
             return;
         }
+        let start_col = self.cursor_col;
         let end = (self.cursor_col + count).min(len);
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        self.snapshot();
         for col in self.cursor_col..end {
             self.buffer.delete_char_at(self.cursor_row, col);
             self.buffer.insert_char(self.cursor_row, col, ch);
         }
         self.cursor_col = end.saturating_sub(1);
+        self.set_op_marks(
+            Pos {
+                row: self.cursor_row,
+                col: start_col,
+            },
+            Pos {
+                row: self.cursor_row,
+                col: self.cursor_col,
+            },
+        );
         self.set_curswant = true;
         self.history.seal();
     }
@@ -3781,24 +4233,52 @@ impl Editor {
         if self.cursor_row + 1 >= self.buffer.line_count() {
             return;
         }
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        self.snapshot();
+        let row = self.cursor_row;
+        let first_len = self.line_len_at(row);
         let mut joined = count.saturating_sub(1).max(1);
         let mut first = true;
         while joined > 0 && self.cursor_row + 1 < self.buffer.line_count() {
-            let next = self.buffer.line(self.cursor_row + 1).to_string();
-            let next = next.trim_start().to_string();
+            let next_orig = self.buffer.line(self.cursor_row + 1).to_string();
+            let leading_ws = next_orig
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .count();
+            let next = next_orig.trim_start().to_string();
             let cur_len = self.line_len();
-            if cur_len > 0 && !next.is_empty() {
+            let cur_line = self.buffer.line(self.cursor_row).to_string();
+            let space = cur_len > 0
+                && !next.is_empty()
+                && !cur_line.ends_with(' ')
+                && !cur_line.ends_with('\t')
+                && !next.starts_with(')');
+            if space {
                 self.buffer.insert_str(self.cursor_row, cur_len, " ");
             }
             self.buffer.insert_str(self.cursor_row, self.line_len(), &next);
+            let spaces_added = usize::from(space);
+            let col_amount = cur_len as isize + spaces_added as isize - leading_ws as isize;
+            let spaces_removed = leading_ws as isize - spaces_added as isize;
             self.buffer.delete_line(self.cursor_row + 1);
+            self.adjust_join_cols(
+                self.cursor_row + 1,
+                self.cursor_row,
+                col_amount,
+                spaces_removed,
+            );
             if first {
                 self.cursor_col = cur_len.min(self.line_len().saturating_sub(1));
                 first = false;
             }
             joined -= 1;
         }
+        self.set_op_marks(
+            Pos { row, col: first_len },
+            Pos {
+                row,
+                col: self.line_len_at(row),
+            },
+        );
         self.set_curswant = true;
         self.history.seal();
     }
@@ -3851,8 +4331,10 @@ impl Editor {
         if self.line_len() == 0 {
             return;
         }
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        let start_col = self.cursor_col;
+        self.snapshot();
         let mut col = self.cursor_col;
+        let mut changed = false;
         for _ in 0..count {
             let Some(ch) = self.buffer.line(self.cursor_row).chars().nth(col) else {
                 break;
@@ -3864,6 +4346,7 @@ impl Editor {
             };
             self.buffer.delete_char_at(self.cursor_row, col);
             self.buffer.insert_str(self.cursor_row, col, &swapped);
+            changed = true;
             col += swapped.chars().count();
             if col >= self.line_len() {
                 col = self.line_len().saturating_sub(1);
@@ -3871,6 +4354,18 @@ impl Editor {
             }
         }
         self.cursor_col = col;
+        if changed {
+            self.set_op_marks(
+                Pos {
+                    row: self.cursor_row,
+                    col: start_col,
+                },
+                Pos {
+                    row: self.cursor_row,
+                    col: self.cursor_col.saturating_sub(1),
+                },
+            );
+        }
         self.set_curswant = true;
         self.history.seal();
     }
@@ -3879,13 +4374,18 @@ impl Editor {
         if self.cursor_col >= self.line_len() {
             return;
         }
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        self.snapshot();
+        let pos = Pos {
+            row: self.cursor_row,
+            col: self.cursor_col,
+        };
         for _ in 0..count {
             if self.cursor_col >= self.line_len() {
                 break;
             }
             self.delete_forward();
         }
+        self.set_op_marks(pos, pos);
         self.set_curswant = true;
         self.history.seal();
     }
@@ -4018,6 +4518,7 @@ impl Editor {
                     self.process_key(key);
                     if self.beep {
                         if is_visual_mode(self.mode) {
+                            self.save_visual_marks();
                             self.mode = Mode::Normal;
                             self.visual_anchor = None;
                             self.visual_capture = None;
@@ -4035,7 +4536,7 @@ impl Editor {
             self.status = "nothing in register".to_string();
             return;
         };
-        self.history.snapshot(&self.buffer, self.cursor_row, self.cursor_col, &self.marks);
+        self.snapshot();
         match reg {
             Register::Linewise(lines) => {
                 let mut block = Vec::with_capacity(lines.len() * count);
@@ -4050,6 +4551,16 @@ impl Editor {
                 self.buffer.insert_lines(at, &block);
                 self.cursor_row = at;
                 self.cursor_col = 0;
+                let last_row = (at + block.len().saturating_sub(1))
+                    .min(self.buffer.line_count().saturating_sub(1));
+                let last_len = self.line_len_at(last_row);
+                self.set_op_marks(
+                    Pos { row: at, col: 0 },
+                    Pos {
+                        row: last_row,
+                        col: last_len.saturating_sub(1),
+                    },
+                );
             }
             Register::Charwise(text) => {
                 let text = text.repeat(count);
@@ -4059,9 +4570,28 @@ impl Editor {
                 } else {
                     self.cursor_col
                 };
+                let row = self.cursor_row;
                 self.buffer.insert_str(self.cursor_row, at, &text);
                 self.cursor_col = at + text.chars().count();
                 self.clamp_cursor_col();
+                let start = Pos { row, col: at };
+                let end = if text.is_empty() {
+                    start
+                } else if text.contains('\n') {
+                    let segments: Vec<&str> = text.split('\n').collect();
+                    let last_row = row + segments.len() - 1;
+                    let last_len = segments.last().map(|s| s.chars().count()).unwrap_or(0);
+                    Pos {
+                        row: last_row.min(self.buffer.line_count().saturating_sub(1)),
+                        col: last_len.saturating_sub(1),
+                    }
+                } else {
+                    Pos {
+                        row,
+                        col: at + text.chars().count() - 1,
+                    }
+                };
+                self.set_op_marks(start, end);
             }
             Register::Block(lines) => {
                 let col = if after {
@@ -4069,6 +4599,7 @@ impl Editor {
                 } else {
                     self.cursor_col
                 };
+                let start_row = self.cursor_row;
                 for (i, text) in lines.iter().enumerate() {
                     let row = self.cursor_row + i;
                     if row >= self.buffer.line_count() {
@@ -4079,6 +4610,19 @@ impl Editor {
                 self.cursor_row = self.cursor_row.min(self.buffer.line_count().saturating_sub(1));
                 self.cursor_col = col;
                 self.clamp_cursor_col();
+                let last_row = (start_row + lines.len().saturating_sub(1))
+                    .min(self.buffer.line_count().saturating_sub(1));
+                let last_len = lines.last().map(|t| t.chars().count()).unwrap_or(0);
+                self.set_op_marks(
+                    Pos {
+                        row: start_row,
+                        col,
+                    },
+                    Pos {
+                        row: last_row,
+                        col: col + last_len.saturating_sub(1),
+                    },
+                );
             }
         }
         self.set_curswant = true;
@@ -4313,14 +4857,6 @@ impl Editor {
         })
     }
 
-    fn history_line_adjust(&self, target: &Rope) -> Option<LineAdjust> {
-        let old: Vec<String> = (0..self.buffer.line_count())
-            .map(|row| self.buffer.line_string(row))
-            .collect();
-        let new = Self::rope_lines(target);
-        Self::diff_line_adjust(&old, &new)
-    }
-
     fn undo(&mut self) {
         self.sync_adjustments();
         let Some(target) = self.history.undo_target_rope() else {
@@ -4329,18 +4865,28 @@ impl Editor {
             return;
         };
         self.set_pcmark();
-        let adjust = self.history_line_adjust(&target);
+        let old_lines: Vec<String> = (0..self.buffer.line_count())
+            .map(|row| self.buffer.line_string(row))
+            .collect();
+        let new_lines = Self::rope_lines(&target);
+        let adjust = Self::diff_line_adjust(&old_lines, &new_lines);
         let marks_before = self.marks.clone();
+        let visual_before = self.visual_marks();
         if let Some(adj) = adjust {
             self.apply_line_adjustments(&[adj]);
         }
+        let mut visual = self.visual_marks();
         if self.history.undo(
             &mut self.buffer,
             &mut self.cursor_row,
             &mut self.cursor_col,
             &mut self.marks,
             marks_before,
+            &mut visual,
+            visual_before,
         ) {
+            self.apply_visual_marks_opt(visual);
+            self.op_marks_after_change(&old_lines, &new_lines);
             self.status = "undo".to_string();
             let last = self.buffer.line_count().saturating_sub(1);
             self.cursor_row = self.cursor_row.min(last);
@@ -4359,18 +4905,28 @@ impl Editor {
             return;
         };
         self.set_pcmark();
-        let adjust = self.history_line_adjust(&target);
+        let old_lines: Vec<String> = (0..self.buffer.line_count())
+            .map(|row| self.buffer.line_string(row))
+            .collect();
+        let new_lines = Self::rope_lines(&target);
+        let adjust = Self::diff_line_adjust(&old_lines, &new_lines);
         let marks_before = self.marks.clone();
+        let visual_before = self.visual_marks();
         if let Some(adj) = adjust {
             self.apply_line_adjustments(&[adj]);
         }
+        let mut visual = self.visual_marks();
         if self.history.redo(
             &mut self.buffer,
             &mut self.cursor_row,
             &mut self.cursor_col,
             &mut self.marks,
             marks_before,
+            &mut visual,
+            visual_before,
         ) {
+            self.apply_visual_marks_opt(visual);
+            self.op_marks_after_change(&old_lines, &new_lines);
             self.status = "redo".to_string();
             let last = self.buffer.line_count().saturating_sub(1);
             self.cursor_row = self.cursor_row.min(last);
@@ -5133,8 +5689,364 @@ mod tests {
         let mut editor = Editor::new(None).unwrap();
         editor.buffer.restore_rope(Rope::from_str(text), false);
         editor.cursor_row = 0;
-        editor.cursor_col = 0;
+        editor.cursor_col = editor.first_non_blank();
+        editor.curswant = editor.cursor_vcol();
+        let last = editor.buffer.line_count().saturating_sub(1);
+        if last > 0 || editor.line_len_at(0) > 0 {
+            editor.op_start = Some(Pos { row: 0, col: 0 });
+            editor.op_end = Some(Pos { row: last, col: 0 });
+        }
         editor
+    }
+
+    fn feed(editor: &mut Editor, keys: &str) {
+        let chars: Vec<char> = keys.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '<' {
+                if let Some(off) = chars[i..].iter().position(|&c| c == '>') {
+                    let tok: String = chars[i + 1..i + off].iter().collect();
+                    let key = match tok.as_str() {
+                        "Esc" => Some(Key::Esc),
+                        "CR" => Some(Key::Enter),
+                        "BS" => Some(Key::Backspace),
+                        "C-v" => Some(Key::Ctrl('v')),
+                        "C-r" => Some(Key::Ctrl('r')),
+                        "C-o" => Some(Key::Ctrl('o')),
+                        "C-i" => Some(Key::Ctrl('i')),
+                        _ => None,
+                    };
+                    if let Some(k) = key {
+                        editor.handle_key(k);
+                        i += off + 1;
+                        continue;
+                    }
+                }
+            }
+            editor.handle_key(Key::Char(chars[i]));
+            i += 1;
+        }
+    }
+
+    fn op_marks(editor: &Editor) -> ((usize, usize), (usize, usize)) {
+        let s = editor.op_start.expect("op_start");
+        let e = editor.op_end.expect("op_end");
+        ((s.row, s.col), (e.row, e.col))
+    }
+
+    fn visual_marks(editor: &Editor) -> ((usize, usize), (usize, usize)) {
+        let s = editor.resolve_visual_mark('<').expect("'<");
+        let e = editor.resolve_visual_mark('>').expect("'>");
+        ((s.row, s.col), (e.row, e.col))
+    }
+
+    fn check_ops(content: &str, cases: &[(&str, (usize, usize), (usize, usize))]) {
+        for &(keys, start, end) in cases {
+            let mut e = editor_with(content);
+            feed(&mut e, keys);
+            assert_eq!(op_marks(&e), (start, end), "keys={keys} content={content}");
+        }
+    }
+
+    #[test]
+    fn op_marks_delete_ops() {
+        let c = "abcdef ghi\nghijkl\nmnopqr";
+        check_ops(
+            c,
+            &[
+                ("0llx", (0, 2), (0, 2)),
+                ("0llX", (0, 1), (0, 1)),
+                ("0llD", (0, 2), (0, 2)),
+                ("0lldw", (0, 2), (0, 2)),
+                ("0llwdiw", (0, 7), (0, 7)),
+                ("0llwdaw", (0, 6), (0, 6)),
+                ("0ll2Gdk", (0, 2), (0, 2)),
+                ("0ll2GdG", (1, 2), (1, 2)),
+                ("2ldd", (0, 2), (0, 2)),
+                ("0lljmaggd'a", (0, 2), (0, 2)),
+                ("0llmaggd'a", (0, 0), (0, 0)),
+                ("0llmaggjd'a", (0, 0), (0, 0)),
+                ("vllD", (0, 0), (0, 0)),
+            ],
+        );
+    }
+
+    #[test]
+    fn op_marks_yank_ops() {
+        let c = "abcdef ghi\nghijkl\nmnopqr";
+        check_ops(
+            c,
+            &[
+                ("yy", (0, 0), (0, MAXCOL)),
+                ("0llyy", (0, 0), (0, MAXCOL)),
+                ("0llyj", (0, 0), (1, MAXCOL)),
+                ("Vjy", (0, 0), (1, MAXCOL)),
+                ("yw", (0, 0), (0, 6)),
+                ("ye", (0, 0), (0, 5)),
+                ("y$", (0, 0), (0, 9)),
+                ("yiw", (0, 0), (0, 5)),
+                ("yaw", (0, 0), (0, 6)),
+                ("0llyiw", (0, 0), (0, 5)),
+                ("0llyaw", (0, 0), (0, 6)),
+                ("vly", (0, 0), (0, 1)),
+                ("v$y", (0, 0), (0, 9)),
+                ("v$jy", (0, 0), (1, 5)),
+                ("$v$y", (0, 9), (0, 9)),
+                ("0vly", (0, 0), (0, 1)),
+            ],
+        );
+        check_ops("one two three\nfour", &[("y2w", (0, 0), (0, 7))]);
+        check_ops("abcdef\nghijkl", &[("v$y", (0, 0), (0, 5))]);
+        check_ops("abc\nghijkl", &[("v$y", (0, 0), (0, 2))]);
+    }
+
+    #[test]
+    fn op_marks_case_ops() {
+        let c = "abcdef ghi\nghijkl\nmnopqr";
+        check_ops(
+            c,
+            &[
+                ("gUw", (0, 0), (0, 6)),
+                ("g~w", (0, 0), (0, 6)),
+                ("gUU", (0, 0), (0, 9)),
+                ("0llgUU", (0, 0), (0, 9)),
+                ("0ll2GgUU", (1, 0), (1, 5)),
+                ("g~~", (0, 0), (0, 9)),
+                ("V~", (0, 0), (0, 9)),
+                ("0llVj~", (0, 0), (1, 5)),
+                ("vl~", (0, 0), (0, 1)),
+                ("v$~", (0, 0), (0, 10)),
+                ("v$j$~", (0, 0), (1, 6)),
+                ("0llvll~", (0, 2), (0, 4)),
+                ("$vh~", (0, 8), (0, 9)),
+                ("2llgUU", (0, 0), (0, 9)),
+            ],
+        );
+        check_ops("abcdef", &[("v$~", (0, 0), (0, 5)), ("3~", (0, 0), (0, 2))]);
+        check_ops(
+            "foo bar\nbaz qux\n\nend line",
+            &[
+                ("dip", (0, 0), (0, 0)),
+                ("gUip", (0, 0), (1, 6)),
+                ("yip", (0, 0), (1, MAXCOL)),
+                ("gUiw", (0, 0), (0, 2)),
+                ("diw", (0, 0), (0, 0)),
+                ("daw", (0, 0), (0, 0)),
+            ],
+        );
+    }
+
+    #[test]
+    fn op_marks_shift_ops() {
+        let c = "abcdef\nghijkl\nmnopqr";
+        check_ops(
+            c,
+            &[
+                (">>", (0, 0), (0, 6)),
+                ("0ll>>", (0, 2), (0, 6)),
+                ("<<", (0, 0), (0, 5)),
+                ("j>l", (1, 0), (1, 6)),
+                ("2G>k", (0, 0), (1, 6)),
+                ("0llVj>", (0, 0), (1, 6)),
+                ("V>", (0, 0), (0, 6)),
+                ("vl>", (0, 0), (0, 6)),
+                ("0llvl>", (0, 2), (0, 6)),
+                ("v$j$>", (0, 0), (1, 6)),
+                ("$vh>", (0, 4), (0, 6)),
+            ],
+        );
+        check_ops("  abcdef\n  ghijkl", &[("2l>>", (0, 4), (0, 8))]);
+        check_ops("  abcdef\n  ghijkl", &[("0ll<<", (0, 2), (0, 5))]);
+        check_ops("  abcdef\n  ghijkl", &[("j<l", (1, 2), (1, 5))]);
+        check_ops("  abcdef\n  ghijkl", &[("0llvl<", (0, 2), (0, 5))]);
+    }
+
+    #[test]
+    fn op_marks_join_replace_tilde() {
+        check_ops("abcdef\nghijkl", &[("J", (0, 6), (0, 13))]);
+        check_ops("abcdef\nghijkl", &[("gJ", (0, 6), (0, 12))]);
+        check_ops("abc\ndef\nghi", &[("3J", (0, 3), (0, 11))]);
+        check_ops("abcdef\nghijkl", &[("0llJ", (0, 6), (0, 13))]);
+        check_ops("abcdef\n\n", &[("J", (0, 6), (0, 6))]);
+        check_ops("abc \ndef", &[("J", (0, 4), (0, 7))]);
+        check_ops("abcdef\nghij", &[("2llJ", (0, 6), (0, 11))]);
+        check_ops(
+            "abcdef",
+            &[
+                ("rX", (0, 0), (0, 0)),
+                ("2rX", (0, 0), (0, 1)),
+                ("3rX", (0, 0), (0, 2)),
+                ("0llrZ", (0, 2), (0, 2)),
+                ("~", (0, 0), (0, 0)),
+                ("3~", (0, 0), (0, 2)),
+                ("0ll~", (0, 2), (0, 2)),
+                ("99~", (0, 0), (0, 4)),
+            ],
+        );
+    }
+
+    #[test]
+    fn op_marks_insert_and_change() {
+        let c = "abcdef\nghijkl";
+        check_ops(
+            c,
+            &[
+                ("iX<Esc>", (0, 0), (0, 1)),
+                ("aX<Esc>", (0, 1), (0, 2)),
+                ("AX<Esc>", (0, 6), (0, 7)),
+                ("IX<Esc>", (0, 0), (0, 1)),
+                ("oX<Esc>", (1, 0), (1, 1)),
+                ("OX<Esc>", (0, 0), (0, 1)),
+                ("0llA<Esc>", (0, 6), (0, 6)),
+                ("0lli<Esc>", (0, 2), (0, 2)),
+                ("0lliXY<Esc>", (0, 2), (0, 4)),
+                ("0lliA<CR>B<Esc>", (0, 2), (1, 1)),
+                ("cwX<Esc>", (0, 0), (0, 1)),
+                ("CX<Esc>", (0, 0), (0, 1)),
+                ("sX<Esc>", (0, 0), (0, 1)),
+                ("SX<Esc>", (0, 0), (0, 1)),
+                ("2lcwX<Esc>", (0, 2), (0, 3)),
+                ("2lsX<Esc>", (0, 2), (0, 3)),
+                ("2liX<Esc>", (0, 2), (0, 3)),
+                ("2laX<Esc>", (0, 3), (0, 4)),
+                ("0llccX<Esc>", (0, 0), (0, 1)),
+                ("2llccX<Esc>", (0, 0), (0, 1)),
+                ("0llCX<Esc>", (0, 2), (0, 3)),
+                ("0llsX<Esc>", (0, 2), (0, 3)),
+                ("0llSX<Esc>", (0, 0), (0, 1)),
+            ],
+        );
+        check_ops("  abcdef", &[("ccX<Esc>", (0, 2), (0, 3))]);
+        check_ops("  abcdef", &[("2llccX<Esc>", (0, 2), (0, 3))]);
+        check_ops("  abcdef", &[("cc<Esc>", (0, 2), (0, 0))]);
+        check_ops("  abcdef", &[("0llccX<Esc>", (0, 2), (0, 3))]);
+    }
+
+    #[test]
+    fn op_marks_put() {
+        check_ops(
+            "abcdef\nghijkl\nmnopqr",
+            &[
+                ("yy2Gp", (2, 0), (2, 5)),
+                ("yy2GP", (1, 0), (1, 5)),
+                ("1Gyyp", (1, 0), (1, 5)),
+                ("yy3p", (1, 0), (3, 5)),
+                ("0dl$p", (0, 5), (0, 5)),
+                ("0dl2Gp", (1, 1), (1, 1)),
+                ("0dl2GP", (1, 0), (1, 0)),
+                ("0dl3p", (0, 1), (0, 3)),
+            ],
+        );
+        check_ops("abc", &[("y$p", (0, 1), (0, 3))]);
+        check_ops(
+            "abcdef\nghijkl\nmnopqr",
+            &[("0<C-v>jlyGp", (2, 1), (3, 2))],
+        );
+        check_ops(
+            "abcdef\nghijkl\nmnopqr",
+            &[("0<C-v>jlyGP", (2, 0), (3, 1))],
+        );
+    }
+
+    #[test]
+    fn op_marks_block_ops() {
+        let c = "abcdef\nghijkl\nmnopqr";
+        check_ops(
+            c,
+            &[
+                ("0<C-v>jld", (0, 0), (1, 0)),
+                ("0ll<C-v>jld", (0, 2), (1, 2)),
+                ("0<C-v>jlD", (0, 0), (1, 0)),
+                ("0<C-v>jly", (0, 0), (1, 1)),
+                ("0<C-v>jl~", (0, 0), (1, 1)),
+                ("l<C-v>jl~", (0, 1), (1, 2)),
+                ("0<C-v>jl>", (0, 0), (1, 6)),
+                ("l<C-v>jl>", (0, 1), (1, 7)),
+                ("0<C-v>jlIX<Esc>", (0, 0), (1, 1)),
+                ("0<C-v>jlAX<Esc>", (0, 2), (1, 3)),
+                ("0<C-v>jlI<Esc>", (0, 0), (0, 0)),
+                ("0<C-v>jlA<Esc>", (0, 2), (0, 2)),
+                ("0<C-v>jlcX<Esc>", (0, 0), (0, 1)),
+                ("l<C-v>jlcX<Esc>", (0, 1), (0, 2)),
+                ("0<C-v>jlc<Esc>", (0, 0), (0, 0)),
+                ("0<C-v>jlCX<Esc>", (0, 0), (0, 1)),
+            ],
+        );
+        check_ops("  abcdef\n  ghijkl", &[("0ll<C-v>jl<", (0, 2), (1, 7))]);
+    }
+
+    #[test]
+    fn visual_marks_basic() {
+        let cases: &[(&str, &str, (usize, usize), (usize, usize))] = &[
+            ("abcdef\nghijkl", "0v<Esc>", (0, 0), (0, 0)),
+            ("abcdef\nghijkl", "0vll<Esc>", (0, 0), (0, 2)),
+            ("abcdef\nghijkl", "0<C-v>jl<Esc>", (0, 0), (1, 1)),
+            ("abcdef\nghijkl", "0V<Esc>", (0, 0), (0, MAXCOL)),
+            ("abcdef\nghijkl", "0vj<Esc>", (0, 0), (1, 0)),
+            ("abcdef\nghijkl", "vll<Esc>", (0, 0), (0, 2)),
+            ("abcdef\nghijkl", "v$<Esc>", (0, 0), (0, 6)),
+            ("abcdef\nghijkl", "vllD", (0, 0), (0, 2)),
+            ("abcdef\nghijkl", "VjD", (0, 0), (0, MAXCOL)),
+            ("abcdef\nghijkl", "Vjy", (0, 0), (1, MAXCOL)),
+        ];
+        for &(content, keys, s, e) in cases {
+            let mut ed = editor_with(content);
+            feed(&mut ed, keys);
+            assert_eq!(visual_marks(&ed), (s, e), "keys={keys}");
+        }
+    }
+
+    #[test]
+    fn visual_marks_join_and_undo() {
+        let mut e = editor_with("abcdef\nghijkl\nmnopqr");
+        feed(&mut e, "0jvj<Esc>2G0J");
+        assert_eq!(visual_marks(&e), ((1, 0), (1, 7)));
+        let mut e = editor_with("abcdef\nghijkl\nmnopqr");
+        feed(&mut e, "0jvjll<Esc>2G0J");
+        assert_eq!(visual_marks(&e), ((1, 0), (1, 9)));
+        let mut e = editor_with("abc\ndef\nghi");
+        feed(&mut e, "0vjll<Esc>gg2J");
+        assert_eq!(visual_marks(&e), ((0, 0), (0, 6)));
+
+        let mut e = editor_with("abcdef\nghijkl\nmnopqr");
+        feed(&mut e, "0vjll<Esc>2G0dd");
+        assert_eq!(visual_marks(&e), ((0, 0), (1, 2)));
+        let mut e = editor_with("abcdef\nghijkl\nmnopqr");
+        feed(&mut e, "2Gvjll<Esc>ggdd");
+        assert_eq!(visual_marks(&e), ((0, 0), (1, 2)));
+
+        let mut e = editor_with("abcdef\nghijkl\nmnopqr");
+        feed(&mut e, "0jvjll<Esc>ggddu");
+        assert_eq!(visual_marks(&e), ((1, 0), (2, 2)));
+        feed(&mut e, "<C-r>");
+        assert_eq!(visual_marks(&e), ((0, 0), (1, 2)));
+
+        let mut e = editor_with("abcdef\nghijkl\nmnopqr");
+        feed(&mut e, "0vjll<Esc>ggxu");
+        assert_eq!(visual_marks(&e), ((0, 0), (1, 2)));
+    }
+
+    #[test]
+    fn op_marks_undo_redo() {
+        let c = "abcdef\ncdef\nghij\nqrst";
+        let cases: &[(&str, (usize, usize), (usize, usize))] = &[
+            ("xu", (0, 0), (0, 0)),
+            ("xu<C-r>", (0, 0), (0, 0)),
+            ("2Gxu", (1, 0), (1, 0)),
+            ("ddu", (0, 0), (0, 0)),
+            ("2Gddu", (1, 0), (1, 0)),
+            ("3Gddu", (2, 0), (2, 0)),
+            ("4Gddu", (2, 0), (3, 0)),
+            ("4Gddu<C-r>", (2, 0), (2, 0)),
+            ("iXY<Esc>u", (0, 0), (0, 0)),
+            ("ox<Esc>u", (1, 0), (1, 0)),
+            ("Ju", (0, 0), (1, 0)),
+        ];
+        for &(keys, s, e) in cases {
+            let mut ed = editor_with(c);
+            feed(&mut ed, keys);
+            assert_eq!(op_marks(&ed), (s, e), "keys={keys}");
+        }
     }
 
     #[test]
