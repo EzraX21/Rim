@@ -149,6 +149,7 @@ struct TextObjOutcome {
 
 pub struct Editor {
     pub buffer: Buffer,
+    startup_dir: PathBuf,
     pub mode: Mode,
     pub cursor_row: usize,
     pub cursor_col: usize,
@@ -240,8 +241,10 @@ struct Pending {
 impl Editor {
     pub fn new(file: Option<PathBuf>) -> io::Result<Self> {
         let buffer = Buffer::open(file)?;
+        let startup_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut editor = Self {
             buffer,
+            startup_dir,
             mode: Mode::Normal,
             cursor_row: 0,
             cursor_col: 0,
@@ -486,7 +489,8 @@ impl Editor {
                 self.command_line.clear();
                 self.mode = Mode::Normal;
                 if !path.is_empty() {
-                    self.buffer.set_path(PathBuf::from(path));
+                    let path = self.resolve_save_path(&path);
+                    self.buffer.set_path(path);
                     self.save();
                 }
             }
@@ -4078,7 +4082,8 @@ impl Editor {
                 if path.is_empty() {
                     self.status = "E32: no file name".to_string();
                 } else {
-                    self.buffer.set_path(PathBuf::from(path));
+                    let path = self.resolve_save_path(path);
+                    self.buffer.set_path(path);
                     self.save();
                     if is_quit && !self.buffer.is_dirty() {
                         self.should_quit = true;
@@ -5121,11 +5126,24 @@ impl Editor {
         }
     }
 
+    fn resolve_save_path(&self, path: &str) -> PathBuf {
+        let path = PathBuf::from(path);
+        if path.is_absolute() {
+            path
+        } else {
+            self.startup_dir.join(path)
+        }
+    }
+
     fn save(&mut self) {
         self.history.seal();
         if self.buffer.path().is_none() {
             self.mode = Mode::Prompt;
-            self.command_line.clear();
+            let mut default_path = self.startup_dir.to_string_lossy().into_owned();
+            if !default_path.ends_with(std::path::MAIN_SEPARATOR) {
+                default_path.push(std::path::MAIN_SEPARATOR);
+            }
+            self.command_line = default_path;
             return;
         }
         match self.buffer.save() {
